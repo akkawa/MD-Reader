@@ -3,3 +3,19 @@ build/
 *.exe
 *.mdrtmp
 *.zip
+
+# Local configuration, credentials and build caches
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+*.tmp
+*.obj
+*.o
+*.pdb
+.cache/
+.zig-cache/
+zig-out/
+node_modules/

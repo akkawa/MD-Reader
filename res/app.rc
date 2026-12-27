@@ -1,13 +1,14 @@
 #include <windows.h>
+#include "version.h"
 
 LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 
-1 ICON "app.ico"
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
+MIT_LICENSE RCDATA "LICENSE"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,0,0,1
-PRODUCTVERSION 1,0,0,1
+FILEVERSION MD_VERSION_NUMBERS
+PRODUCTVERSION MD_VERSION_NUMBERS
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -17,8 +18,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "MD Reader"
       VALUE "ProductName", "MD Reader"
-      VALUE "FileVersion", "1.0.0.1"
-      VALUE "ProductVersion", "1.0.0.1"
+      VALUE "FileVersion", MD_VERSION_STRING
+      VALUE "ProductVersion", MD_VERSION_STRING
       VALUE "OriginalFilename", "MDReader.exe"
     END
   END

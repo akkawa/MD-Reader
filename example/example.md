@@ -1,7 +1,7 @@
 # Markdown Example
 
-This file shows **every formatting option** supported by *Markdown Reader*.
-Click the green **View** button to switch to edit mode and see the original text.
+This file shows **every formatting option** supported by *MD Reader*.
+Click **Edit** to switch to edit mode and see the original text.
 
 [Go to Tables](#tables) · [Go to Footnotes](#footnotes)
 

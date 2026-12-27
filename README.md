@@ -1,8 +1,8 @@
 # MD Reader — Notepad for Markdown
 
-Markdown reader and editor for Windows. Open a `.md` file to see the formatted text. Click **View** to edit the source and **Edit** to return to the preview. Both modes show the source character count.
+Markdown reader and editor for Windows. Open a `.md` file to see the formatted text. Click **Edit** to edit the source and **View** to return to the preview. Both modes show the source character count.
 
-Minimal style.
+MD Reader uses the Windows display language at startup. The app uses Russian for Russian Windows profiles and English otherwise. Windows controls the language of system dialogs.
 
 ## Quick start
 
@@ -13,6 +13,7 @@ Minimal style.
 
 ## Editing and display
 
+- Press **Ctrl+F** in either mode to search. Selected text fills the search box. Press **Enter** for the next match or **Esc** to close the dialog.
 - Use **Theme** on the right to follow your system settings or choose light or dark mode.
 - The editing toolbar lets you add headings, lists, links, block quotes, and code blocks.
 - The status bar shows the current line, character count, zoom level, line endings, and encoding.

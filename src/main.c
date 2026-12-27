@@ -16,6 +16,7 @@
 #include <windows.h>
 #include <richedit.h>
 #include <commdlg.h>
+#include <dlgs.h>
 #include <shellapi.h>
 #include <commctrl.h>
 #include <stdio.h>
@@ -25,6 +26,7 @@
 #include <ctype.h>
 #include <wchar.h>
 #include <wctype.h>
+#include "../res/version.h"
 
 #ifndef MSFTEDIT_CLASS
 #define MSFTEDIT_CLASS L"RICHEDIT50W"
@@ -32,7 +34,7 @@
 
 #define APP_NAME L"MD Reader"
 #define PATHMAX 2048
-enum { ID_TOGGLE = 101, ID_OPEN, ID_SAVE, ID_THEME, ID_EDIT = 200 };
+enum { ID_TOGGLE = 101, ID_OPEN, ID_SAVE, ID_THEME, ID_FIND, ID_ABOUT, ID_EDIT = 200 };
 enum { ENC_UTF8, ENC_UTF8BOM, ENC_UTF16, ENC_ANSI };
 
 /* ------------------------------------------------------------------ */
@@ -42,10 +44,18 @@ enum { ENC_UTF8, ENC_UTF8BOM, ENC_UTF16, ENC_ANSI };
 #include <uxtheme.h>
 static BOOL dark;
 static DWORD theme;
-static HWND themeBtn;
+static HWND themeBtn, aboutBtn;
 static int countStale=1;
 static unsigned charCount;
-static const wchar_t *themeNames[]={L"&\u0421\u0438\u0441\u0442\u0435\u043c\u043d\u0430\u044f",L"\u0421&\u0432\u0435\u0442\u043b\u0430\u044f",L"&\u0422\u0451\u043c\u043d\u0430\u044f"};
+/* Follow the user's Windows display language, not the input layout or region.
+   Common dialogs supply their own localized controls. */
+static int ui_ru;
+static void set_ui_language(LANGID language) {
+  ui_ru = PRIMARYLANGID(language) == LANG_RUSSIAN;
+}
+static const wchar_t *ui_text(const wchar_t *en, const wchar_t *ru) {
+  return ui_ru ? ru : en;
+}
 static const wchar_t placementKey[]=L"Software\\MDReader";
 static void save_position(HWND h) {
   WINDOWPLACEMENT p={0}; p.length=sizeof p;
@@ -94,7 +104,7 @@ static WNDPROC g_reProc;
 typedef struct { char *p; size_t n, cap; } Buf;
 typedef struct { wchar_t *p; int n, cap; } WBuf;
 
-static void oom(void) { MessageBoxW(NULL, L"Out of memory.", APP_NAME, MB_ICONERROR); ExitProcess(1); }
+static void oom(void) { MessageBoxW(NULL, ui_text(L"Out of memory.", L"Недостаточно памяти."), APP_NAME, MB_ICONERROR); ExitProcess(1); }
 
 static void bgrow(Buf *b, size_t add) {
   if (b->n + add + 1 <= b->cap) return;
@@ -1372,57 +1382,64 @@ static void blocks(R *r, Sl *L, int n, int li) {
   }
 }
 
+/* Shared colors for the window, editor and Markdown preview. */
+typedef struct {
+  COLORREF page, ink, bar, label, subtle, divider, hover, pressed, mark, alert;
+  COLORREF rtf[19];
+} Palette;
+static Palette colors;
+
+static COLORREF blend(COLORREF a, COLORREF b, int percent) {
+  int p = 100 - percent;
+  return RGB((p*GetRValue(a)+percent*GetRValue(b)+50)/100,
+             (p*GetGValue(a)+percent*GetGValue(b)+50)/100,
+             (p*GetBValue(a)+percent*GetBValue(b)+50)/100);
+}
+
+static void read_palette(void) {
+  COLORREF bg = GetSysColor(COLOR_WINDOW), fg = GetSysColor(COLOR_WINDOWTEXT);
+  COLORREF accent = GetSysColor(COLOR_HOTLIGHT);
+  HIGHCONTRASTW hc = {0}; hc.cbSize = sizeof hc;
+  int contrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0) &&
+                 (hc.dwFlags & HCF_HIGHCONTRASTON);
+  int dim = dark && !contrast;
+  /* Legacy GetSysColor exposes light colors even in dark app mode.
+     Use the system endpoints to build a dark neutral ramp. */
+  colors.page = dim ? blend(fg, bg, 12) : bg;
+  colors.ink  = dim ? bg : fg;
+  colors.bar  = dim ? blend(fg, bg, 9) : GetSysColor(COLOR_BTNFACE);
+  colors.label = dim ? blend(bg, fg, 5) : GetSysColor(COLOR_BTNTEXT);
+  colors.subtle = contrast ? colors.label : blend(colors.bar, colors.label, 68);
+  colors.divider = contrast ? colors.label : blend(colors.bar, colors.label, 13);
+  colors.hover = contrast ? colors.bar : blend(colors.bar, colors.label, dim ? 10 : 6);
+  colors.pressed = contrast ? colors.bar : blend(colors.bar, colors.label, dim ? 16 : 11);
+  colors.mark = contrast ? bg : dim ? RGB(103,82,18) : RGB(255,239,153);
+  colors.alert = contrast ? fg : dim ? RGB(255,153,164) : RGB(173,26,31);
+
+  COLORREF ink = colors.ink, paper = colors.page;
+  COLORREF link = dim ? blend(accent, bg, 46) : accent;
+  COLORREF muted = contrast ? ink : blend(paper, ink, 71);
+  COLORREF edge = contrast ? ink : blend(paper, ink, 17);
+  COLORREF block = contrast ? paper : blend(paper, ink, 5);
+  COLORREF good = contrast ? ink : dim ? RGB(134,216,148) : RGB(17,112,37);
+  /* 1-based RTF indices: 1-5 text/link/code/block/quote, 6-10 border/header/
+     highlight/rule/quote bar, 11-14 task/code fill/title/stripe, 15-19 alerts. */
+  const COLORREF rtf[] = {
+    ink, link, ink, block, muted, edge,
+    contrast ? paper : blend(paper,ink,7), colors.mark, edge,
+    contrast ? ink : blend(paper,ink,36), good, block, ink,
+    contrast ? paper : blend(paper,ink,2), link, good, ink,
+    contrast ? ink : dim ? RGB(255,206,96) : RGB(137,82,0), colors.alert
+  };
+  _Static_assert(ARRAYSIZE(colors.rtf) == ARRAYSIZE(rtf), "RTF palette size");
+  memcpy(colors.rtf, rtf, sizeof rtf);
+}
+
 static const char RTF_HEAD[] =
   "{\\rtf1\\ansi\\ansicpg1252\\deff0\\uc1"
   "{\\fonttbl{\\f0\\fswiss\\fcharset0 Segoe UI;}{\\f1\\fmodern\\fcharset0 Consolas;}"
   "{\\f2\\fnil\\fcharset0 Segoe UI Symbol;}{\\f3\\fnil\\fcharset0 Segoe UI Emoji;}}"
-  "{\\colortbl;"
-  "\\red31\\green35\\blue40;"      /* 1 text */
-  "\\red9\\green105\\blue218;"     /* 2 link */
-  "\\red175\\green30\\blue45;"     /* 3 inline code */
-  "\\red246\\green248\\blue250;"   /* 4 code block background */
-  "\\red89\\green99\\blue110;"     /* 5 muted text / quote */
-  "\\red208\\green215\\blue222;"   /* 6 borders */
-  "\\red234\\green238\\blue242;"   /* 7 table header */
-  "\\red255\\green232\\blue130;"   /* 8 highlight */
-  "\\red200\\green206\\blue214;"   /* 9 horizontal rule */
-  "\\red175\\green184\\blue193;"   /* 10 quote bar */
-  "\\red26\\green127\\blue55;"     /* 11 green (completed task) */
-  "\\red239\\green241\\blue243;"   /* 12 inline code background */
-  "\\red13\\green46\\blue92;"      /* 13 headings */
-  "\\red248\\green250\\blue251;"   /* 14 zebra-striped row */
-  "\\red9\\green105\\blue218;"     /* 15 note */
-  "\\red26\\green127\\blue55;"     /* 16 tip */
-  "\\red130\\green80\\blue223;"    /* 17 important */
-  "\\red154\\green103\\blue0;"     /* 18 warning */
-  "\\red207\\green34\\blue46;"     /* 19 caution */
-  "}\\viewkind4\n";
-
-static const char DARK_HEAD[] =
-  "{\\rtf1\\ansi\\ansicpg1252\\deff0\\uc1"
-  "{\\fonttbl{\\f0\\fswiss\\fcharset0 Segoe UI;}{\\f1\\fmodern\\fcharset0 Consolas;}"
-  "{\\f2\\fnil\\fcharset0 Segoe UI Symbol;}{\\f3\\fnil\\fcharset0 Segoe UI Emoji;}}"
-  "{\\colortbl;"
-  "\\red241\\green241\\blue241;"      /* 1 text */
-  "\\red96\\green205\\blue255;"     /* 2 link */
-  "\\red255\\green153\\blue153;"     /* 3 inline code */
-  "\\red51\\green51\\blue51;"   /* 4 code block background */
-  "\\red198\\green198\\blue198;"     /* 5 muted text / quote */
-  "\\red80\\green80\\blue80;"   /* 6 borders */
-  "\\red48\\green48\\blue48;"   /* 7 table header */
-  "\\red113\\green79\\blue0;"   /* 8 highlight */
-  "\\red99\\green99\\blue99;"   /* 9 horizontal rule */
-  "\\red133\\green133\\blue133;"   /* 10 quote bar */
-  "\\red134\\green223\\blue153;"     /* 11 green (completed task) */
-  "\\red57\\green57\\blue57;"   /* 12 inline code background */
-  "\\red215\\green237\\blue255;"      /* 13 headings */
-  "\\red44\\green44\\blue44;"   /* 14 zebra-striped row */
-  "\\red96\\green205\\blue255;"     /* 15 note */
-  "\\red134\\green223\\blue153;"     /* 16 tip */
-  "\\red203\\green166\\blue255;"    /* 17 important */
-  "\\red255\\green206\\blue103;"     /* 18 warning */
-  "\\red255\\green137\\blue137;"     /* 19 caution */
-  "}\\viewkind4\n";
+  "{\\colortbl;";
 
 static char *md_to_rtf(const wchar_t *src, int avail, size_t *outlen) {
   WBuf t = {0};
@@ -1488,7 +1505,12 @@ static char *md_to_rtf(const wchar_t *src, int avail, size_t *outlen) {
   memset(&r, 0, sizeof r);
   r.avail = avail;
   r.at_start = 1;
-  bs(&r.o, dark ? DARK_HEAD : RTF_HEAD);
+  bs(&r.o, RTF_HEAD);
+  for (int i = 0; i < (int)ARRAYSIZE(colors.rtf); i++) {
+    COLORREF c = colors.rtf[i];
+    bf(&r.o, "\\red%d\\green%d\\blue%d;", GetRValue(c), GetGValue(c), GetBValue(c));
+  }
+  bs(&r.o, "}\\viewkind4\n");
   blocks(&r, L, n, 0);
   if (g_foots.n) {
     hr(&r, 0);
@@ -1566,7 +1588,7 @@ static void set_path(const wchar_t *p) {
 static void update_title(void) {
   wchar_t t[PATHMAX + 64];
   const wchar_t *name = g_path[0] ? wcsrchr(g_path, '\\') : NULL;
-  name = name ? name + 1 : (g_path[0] ? g_path : L"Untitled");
+  name = name ? name + 1 : (g_path[0] ? g_path : ui_text(L"Untitled", L"Без имени"));
   _snwprintf(t, PATHMAX + 64, L"%ls%ls \u2014 %ls", g_dirty ? L"\u25CF " : L"", name, APP_NAME);
   t[PATHMAX + 63] = 0;
   SetWindowTextW(g_wnd, t);
@@ -1658,7 +1680,7 @@ static int save_file(const wchar_t *path) {
   }
   if (!ok) ok = write_bytes(path, bytes, bn);
   free(bytes);
-  if (!ok) { show_err(L"Could not save the file:\n%ls", path); return 0; }
+  if (!ok) { show_err(ui_text(L"Could not save the file:\n%ls", L"Не удалось сохранить файл:\n%ls"), path); return 0; }
   return 1;
 }
 
@@ -1674,22 +1696,6 @@ static DWORD CALLBACK stream_cb(DWORD_PTR cookie, LPBYTE buf, LONG cb, LONG *pcb
   s->pos += k;
   *pcb = (LONG)k;
   return 0;
-}
-
-static double get_scroll_ratio(void) {
-  SCROLLINFO si = { sizeof si, SIF_ALL, 0, 0, 0, 0, 0 };
-  POINT p = { 0, 0 };
-  GetScrollInfo(g_re, SB_VERT, &si);
-  SendMessageW(g_re, EM_GETSCROLLPOS, 0, (LPARAM)&p);
-  int range = si.nMax - (int)si.nPage + 1;
-  return range > 0 ? (double)p.y / range : 0.0;
-}
-static void set_scroll_ratio(double r) {
-  SCROLLINFO si = { sizeof si, SIF_ALL, 0, 0, 0, 0, 0 };
-  GetScrollInfo(g_re, SB_VERT, &si);
-  int range = si.nMax - (int)si.nPage + 1;
-  POINT p = { 0, range > 0 ? (int)(r * range) : 0 };
-  SendMessageW(g_re, EM_SETSCROLLPOS, 0, (LPARAM)&p);
 }
 
 static int re_width(void) { RECT rc; GetClientRect(g_re, &rc); return rc.right; }
@@ -1717,9 +1723,182 @@ static void layout(void);
 static void tools_show(int show);
 #define TB_H 42
 
+/* RichEdit counts hidden field instructions and table boundaries in character
+   offsets. Compare its raw text with the actual source, in document order, so
+   identical paragraphs don't all resolve to the first occurrence. */
+typedef struct {
+  CHARRANGE sel;
+  LONG anchor;
+  int y;                         /* relative to the main window, not the toolbar */
+} ReadingPlace;
+static ReadingPlace previousPlace, returnedPlace;
+static int canReturn;
+
+static int char_y(LONG cp) {
+  POINTL pt = {0};
+  SendMessageW(g_re, EM_POSFROMCHAR, (WPARAM)&pt, cp);
+  return pt.y;
+}
+
+static ReadingPlace reading_place(void) {
+  ReadingPlace p = {0};
+  RECT r;
+  SendMessageW(g_re, EM_GETRECT, 0, (LPARAM)&r);
+  SendMessageW(g_re, EM_EXGETSEL, 0, (LPARAM)&p.sel);
+  p.anchor = p.sel.cpMin;
+  int y = char_y(p.anchor);
+  if (y < r.top || y >= r.bottom) {
+    /* Scrolling alone leaves the old caret behind. Follow the visible text. */
+    POINTL pt = { (r.left + r.right) / 2, (r.top + r.bottom) / 2 };
+    p.anchor = (LONG)SendMessageW(g_re, EM_CHARFROMPOS, 0, (LPARAM)&pt);
+    if (p.anchor < 0) p.anchor = 0;
+    y = char_y(p.anchor);
+  }
+  p.y = y + (g_edit ? S(TB_H) : 0);
+  return p;
+}
+
+static void restore_place(ReadingPlace p) {
+  SendMessageW(g_re, EM_EXSETSEL, 0, (LPARAM)&p.sel);
+  RECT r;
+  SendMessageW(g_re, EM_GETRECT, 0, (LPARAM)&r);
+  int target = p.y - (g_edit ? S(TB_H) : 0);
+  if (target < r.top) target = r.top;
+  if (target >= r.bottom) target = r.bottom - 1;
+  /* Measure after selection, focus and toolbar layout, all of which may scroll. */
+  int dy = char_y(p.anchor) - target;
+  POINT scroll = {0};
+  SendMessageW(g_re, EM_GETSCROLLPOS, 0, (LPARAM)&scroll);
+  scroll.y = maxi(0, scroll.y + dy);
+  SendMessageW(g_re, EM_SETSCROLLPOS, 0, (LPARAM)&scroll);
+}
+
+static int view_separator(wchar_t c) {
+  return c <= ' ' || c == 0xa0 || c == 0x2022 || c == 0x25e6 ||
+         c == 0x25aa || (c >= 0xfff9 && c <= 0xfffc);
+}
+
+static const wchar_t *skip_tag(const wchar_t *s) {
+  const wchar_t *p = s + 1;
+  if (*p == '/') p++;
+  while (iswalnum(*p) || *p == '-') p++;
+  if (*p != '>' && *p != ' ' && *p != '/') return s + 1; /* e.g. <https://...> */
+  while (*p && *p != '>' && *p != '\n' && *p != '<') p++;
+  return *p == '>' ? p + 1 : s + 1;
+}
+
+static int reference_line(const wchar_t *s) {
+  if (*s != '[' || (s != g_src && s[-1] != '\n')) return 0;
+  const wchar_t *end = s + 1 + wcscspn(s + 1, L"]\n");
+  return end[0] == ']' && end[1] == ':';
+}
+
+/* Walk matching runs, skipping Markdown syntax and generated RichEdit text.
+   For a gap (e.g. a hidden URL), use the nearest visible boundary. */
+static LONG map_offset(const wchar_t *view, LONG cp, int toEdit) {
+  const wchar_t *s = g_src, *v = view;
+  LONG prev = 0, mapped = 0;
+  while (*s && *v) {
+    if (*v == 'H' && !wcsncmp(v, L"HYPERLINK \"", 11) && wcsncmp(s, v, 11)) {
+      const wchar_t *end = wcschr(v + 11, '"');
+      if (end) { v = end + 1; continue; }
+    }
+    if (*s == *v || (issp(*s) && (*v == ' ' || *v == '\r' || *v == '\v'))) {
+      LONG from = (LONG)(toEdit ? v - view : s - g_src);
+      LONG to = (LONG)(toEdit ? s - g_src : v - view);
+      if (from >= cp) {
+        if (prev && (cp - prev < from - cp || (cp == prev && view_separator(*v)))) return mapped;
+        return to;
+      }
+      prev = from + 1;
+      mapped = to + 1;
+      s++; v++;
+    } else if (reference_line(s)) {
+      s += wcscspn(s, L"\n");
+    } else if (*s == '^' && s > g_src && s[-1] == '[' && v > view && v[-1] == '[' && iswdigit(*v)) {
+      s += wcscspn(s, L"]\n");
+      while (iswdigit(*v)) v++;
+    } else if (view_separator(*v)) v++;
+    else if (issp(*s)) s++;
+    else if ((*v == 0x2610 || *v == 0x2611) && s[0] == '[' && s[1] && s[2] == ']') {
+      s += 3; v++;
+    } else if (*s == '(' && s > g_src && s[-1] == ']') {
+      int level = 1;
+      for (s++; *s && *s != '\n' && level; s++) {
+        if (*s == '\\' && s[1]) s++;
+        else if (*s == '(') level++;
+        else if (*s == ')') level--;
+      }
+    } else if (!wcsncmp(s, L"<!--", 4)) {
+      const wchar_t *end = wcsstr(s + 4, L"-->");
+      if (!end) break;
+      s = end + 3;
+    } else if (*s == '<') s = skip_tag(s);
+    else if (isapunct(*s)) s++;
+    else {
+      /* Generated labels, entities and reference definitions can differ on
+         both sides. Prefer a nearby shared run over a single stray letter. */
+      int ds = 0, dv = 0, best = 256;
+      for (int b = 0; b < 48 && b < best && v[b]; b++) {
+        if (view_separator(v[b])) continue;
+        for (int a = 0; a + b < best && s[a]; a++) {
+          if (s[a] == v[b] && !wcsncmp(s + a, v + b, 3)) {
+            ds = a; dv = b; best = a + b;
+            break;
+          }
+        }
+      }
+      if (ds || dv) { s += ds; v += dv; }
+      else { s++; v++; }
+    }
+  }
+  return mapped;
+}
+
+static wchar_t *raw_text(LONG *length) {
+  GETTEXTLENGTHEX gl = { GTL_NUMCHARS | GTL_PRECISE, 1200 };
+  LRESULT n = SendMessageW(g_re, EM_GETTEXTLENGTHEX, (WPARAM)&gl, 0);
+  if (n <= 0) return NULL;
+  wchar_t *v = malloc(((size_t)n + 1) * sizeof *v);
+  if (!v) oom();
+  GETTEXTEX gt = { (DWORD)((n + 1) * sizeof *v), GT_RAWTEXT, 1200, NULL, NULL };
+  LRESULT got = SendMessageW(g_re, EM_GETTEXTEX, (WPARAM)&gt, (LPARAM)v);
+  *length = got > 0 ? (LONG)got : 0;
+  v[*length] = 0;
+  return v;
+}
+
+static ReadingPlace convert_place(ReadingPlace p, int toEdit) {
+  LONG n;
+  wchar_t *v = raw_text(&n);
+  if (!v) return (ReadingPlace){0};
+  int selected = p.sel.cpMax > p.sel.cpMin;
+  p.anchor = map_offset(v, p.anchor, toEdit);
+  if (selected) {
+    p.sel.cpMin = map_offset(v, p.sel.cpMin, toEdit);
+    p.sel.cpMax = map_offset(v, p.sel.cpMax - 1, toEdit) + 1;
+    LONG limit = toEdit ? (LONG)wcslen(g_src) : (LONG)n;
+    if (p.sel.cpMax > limit) p.sel.cpMax = limit;
+  } else p.sel.cpMin = p.sel.cpMax = p.anchor;
+  free(v);
+  return p;
+}
+
+static const wchar_t *button_label(int id) {
+  switch (id) {
+  case ID_TOGGLE: return g_edit ? ui_text(L"View", L"Просмотр") : ui_text(L"Edit", L"Редактировать");
+  case ID_OPEN: return ui_text(L"Open", L"Открыть");
+  case ID_SAVE: return ui_text(L"Save", L"Сохранить");
+  case ID_THEME: return ui_text(L"Theme", L"Тема");
+  case ID_ABOUT: return ui_text(L"About MD Reader", L"О программе MD Reader");
+  default: return L"";
+  }
+}
+
 static void ui_mode_changed(void) {
   tools_show(g_edit);
   layout();
+  SetWindowTextW(g_btnToggle, button_label(ID_TOGGLE));
   InvalidateRect(g_btnToggle, NULL, FALSE);
   RECT rc;
   GetClientRect(g_wnd, &rc);
@@ -1728,7 +1907,8 @@ static void ui_mode_changed(void) {
 }
 
 static void render_view(int keepScroll) {
-  double ratio = keepScroll ? get_scroll_ratio() : 0.0;
+  ReadingPlace place = keepScroll ? reading_place() : (ReadingPlace){0};
+  canReturn = 0;
   int zn = 0, zd = 0;
   SendMessageW(g_re, EM_GETZOOM, (WPARAM)&zn, (LPARAM)&zd);
   const wchar_t *src = g_src ? g_src : L"";
@@ -1749,20 +1929,17 @@ static void render_view(int keepScroll) {
   SendMessageW(g_re, EM_EMPTYUNDOBUFFER, 0, 0);
   SendMessageW(g_re, EM_SETMODIFY, FALSE, 0);
   if (zn > 0 && zd > 0) SendMessageW(g_re, EM_SETZOOM, (WPARAM)zn, (LPARAM)zd);
-  CHARRANGE cr = { 0, 0 };
-  SendMessageW(g_re, EM_EXSETSEL, 0, (LPARAM)&cr);
   SendMessageW(g_re, WM_SETREDRAW, TRUE, 0);
-  set_scroll_ratio(ratio);
   InvalidateRect(g_re, NULL, TRUE);
   g_loading = 0;
   g_edit = 0;
   if (GetFocus() == g_re) HideCaret(g_re);
   countStale=1;
   ui_mode_changed();
+  if (keepScroll) restore_place(place);
 }
 
 static void enter_edit(void) {
-  double ratio = get_scroll_ratio();
   int zn = 0, zd = 0;
   SendMessageW(g_re, EM_GETZOOM, (WPARAM)&zn, (LPARAM)&zd);
   g_loading = 1;
@@ -1777,7 +1954,7 @@ static void enter_edit(void) {
   cf.dwMask = CFM_FACE | CFM_SIZE | CFM_COLOR | CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_STRIKEOUT | CFM_BACKCOLOR | CFM_LINK | CFM_CHARSET;
   cf.dwEffects = CFE_AUTOBACKCOLOR;
   cf.yHeight = 220;
-  cf.crTextColor = (dark ? RGB(241, 241, 241) : RGB(31, 35, 40));
+  cf.crTextColor = colors.ink;
   cf.bCharSet = DEFAULT_CHARSET;
   wcscpy(cf.szFaceName, L"Consolas");
   SendMessageW(g_re, EM_SETCHARFORMAT, SCF_DEFAULT, (LPARAM)&cf);
@@ -1809,11 +1986,6 @@ static void enter_edit(void) {
   SendMessageW(g_re, EM_SETMODIFY, FALSE, 0);
   if (zn > 0 && zd > 0) SendMessageW(g_re, EM_SETZOOM, (WPARAM)zn, (LPARAM)zd);
   SendMessageW(g_re, WM_SETREDRAW, TRUE, 0);
-  set_scroll_ratio(ratio);
-  POINTL pt = { 2, 2 };
-  LRESULT cp = SendMessageW(g_re, EM_CHARFROMPOS, 0, (LPARAM)&pt);
-  CHARRANGE cr = { (LONG)cp, (LONG)cp };
-  SendMessageW(g_re, EM_EXSETSEL, 0, (LPARAM)&cr);
   InvalidateRect(g_re, NULL, TRUE);
   g_loading = 0;
   g_edit = 1;
@@ -1822,15 +1994,30 @@ static void enter_edit(void) {
 }
 
 static void toggle_mode(void) {
-  if (g_edit) { pull_text(); render_view(1); }
-  else { enter_edit(); SetFocus(NULL); }   /* recreates the text caret */
+  ReadingPlace from = reading_place(), dest;
+  /* An immediate return must be exact even inside invisible Markdown syntax. */
+  int back = canReturn && from.anchor == returnedPlace.anchor && from.y == returnedPlace.y &&
+             from.sel.cpMin == returnedPlace.sel.cpMin && from.sel.cpMax == returnedPlace.sel.cpMax;
+  if (g_edit) {
+    pull_text();
+    render_view(0);
+    dest = back ? previousPlace : convert_place(from, 0);
+  } else {
+    dest = back ? previousPlace : convert_place(from, 1);
+    enter_edit();
+    SetFocus(NULL);   /* recreates the text caret */
+  }
   SetFocus(g_re);
+  restore_place(dest);
+  previousPlace = from;
+  returnedPlace = reading_place();
+  canReturn = 1;
 }
 
 static int load_file(const wchar_t *path) {
   DWORD n = 0;
   unsigned char *b = read_all(path, &n, 512u << 20);
-  if (!b) { show_err(L"Could not open the file:\n%ls", path); return 0; }
+  if (!b) { show_err(ui_text(L"Could not open the file:\n%ls", L"Не удалось открыть файл:\n%ls"), path); return 0; }
   int enc, crlf;
   wchar_t *w = decode_text(b, n, &enc, &crlf);
   free(b);
@@ -1849,12 +2036,14 @@ static int cmd_save(int as) {
   wchar_t p[PATHMAX];
   wcscpy(p, g_path);
   if (as || !g_path[0]) {
-    if (!g_path[0]) wcscpy(p, L"document.md");
+    if (!g_path[0]) wcscpy(p, ui_text(L"document.md", L"Документ.md"));
     OPENFILENAMEW of;
     memset(&of, 0, sizeof of);
     of.lStructSize = sizeof of;
     of.hwndOwner = g_wnd;
-    of.lpstrFilter = L"Markdown (*.md)\0*.md;*.markdown\0Text (*.txt)\0*.txt\0All files\0*.*\0";
+    of.lpstrFilter = ui_text(
+      L"Markdown (*.md)\0*.md;*.markdown\0Text (*.txt)\0*.txt\0All files\0*.*\0",
+      L"Markdown (*.md)\0*.md;*.markdown\0Текстовые документы (*.txt)\0*.txt\0Все файлы\0*.*\0");
     of.lpstrFile = p;
     of.nMaxFile = PATHMAX;
     of.lpstrDefExt = L"md";
@@ -1870,7 +2059,8 @@ static int cmd_save(int as) {
 
 static int confirm_discard(void) {
   if (!g_dirty) return 1;
-  int r = MessageBoxW(g_wnd, L"The file has been modified.\nDo you want to save the changes?", APP_NAME, MB_YESNOCANCEL | MB_ICONWARNING);
+  int r = MessageBoxW(g_wnd, ui_text(L"The file has been modified.\nDo you want to save the changes?",
+                                    L"Сохранить изменения в файле?"), APP_NAME, MB_YESNOCANCEL | MB_ICONWARNING);
   if (r == IDCANCEL) return 0;
   if (r == IDYES) return cmd_save(0);
   return 1;
@@ -1883,12 +2073,140 @@ static void cmd_open(void) {
   memset(&of, 0, sizeof of);
   of.lStructSize = sizeof of;
   of.hwndOwner = g_wnd;
-  of.lpstrFilter = L"Markdown (*.md;*.markdown)\0*.md;*.markdown;*.mdown;*.mkd\0Text (*.txt)\0*.txt\0All files\0*.*\0";
+  of.lpstrFilter = ui_text(
+    L"Markdown (*.md;*.markdown)\0*.md;*.markdown;*.mdown;*.mkd\0Text (*.txt)\0*.txt\0All files\0*.*\0",
+    L"Markdown (*.md;*.markdown)\0*.md;*.markdown;*.mdown;*.mkd\0Текстовые документы (*.txt)\0*.txt\0Все файлы\0*.*\0");
   of.lpstrFile = p;
   of.nMaxFile = PATHMAX;
   of.lpstrInitialDir = g_dir[0] ? g_dir : NULL;
   of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
   if (GetOpenFileNameW(&of)) load_file(p);
+}
+
+/* Native modeless Find dialog. Windows keeps these buffers until FR_DIALOGTERM. */
+static HWND findDialog;
+static UINT findMessage;
+static FINDREPLACEW findOptions;
+static wchar_t findQuery[1024];
+
+static int word_char(wchar_t c) { return c == '_' || IsCharAlphaNumericW(c); }
+
+/* Don't let the floating dialog cover the highlighted line. */
+static void uncover_match(CHARRANGE match) {
+  RECT dlg, line, overlap;
+  if (!findDialog || !GetWindowRect(findDialog, &dlg)) return;
+  GetClientRect(g_re, &line);
+  POINTL first = {0}, last = {0};
+  SendMessageW(g_re, EM_POSFROMCHAR, (WPARAM)&first, match.cpMin);
+  SendMessageW(g_re, EM_POSFROMCHAR, (WPARAM)&last, match.cpMax - 1);
+  line.top = first.y;
+  line.bottom = last.y + S(32);
+  if (first.y == last.y && first.x <= last.x) {
+    line.left = first.x;
+    line.right = last.x + S(20);
+  }
+  MapWindowPoints(g_re, NULL, (POINT *)&line, 2);
+  if (!IntersectRect(&overlap, &dlg, &line)) return;
+  MONITORINFO mi = {0};
+  mi.cbSize = sizeof mi;
+  if (!GetMonitorInfoW(MonitorFromWindow(findDialog, MONITOR_DEFAULTTONEAREST), &mi)) return;
+  int height = dlg.bottom - dlg.top;
+  int y = line.top - height - S(8);
+  if (y < mi.rcWork.top) y = line.bottom + S(8);
+  if (y + height > mi.rcWork.bottom) return;
+  SetWindowPos(findDialog, NULL, dlg.left, maxi(mi.rcWork.top, y), 0, 0,
+               SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static LONG search_range(const wchar_t *text, LONG len, LONG start, const wchar_t *query,
+                         int size, DWORD flags) {
+  int down = (flags & FR_DOWN) != 0;
+  LONG lo = down ? start : 0, hi = down ? len : start;
+  while (hi - lo >= size) {
+    int offset = FindStringOrdinal(down ? FIND_FROMSTART : FIND_FROMEND, text + lo, hi - lo,
+                                   query, size, !(flags & FR_MATCHCASE));
+    if (offset < 0) break;
+    LONG pos = lo + offset;
+    if (!(flags & FR_WHOLEWORD) || ((!pos || !word_char(text[pos - 1])) &&
+                                   (pos + size == len || !word_char(text[pos + size])))) return pos;
+    if (down) lo = pos + 1;
+    else hi = pos + size - 1;
+  }
+  return -1;
+}
+
+static int find_next(const wchar_t *query, DWORD flags) {
+  if (!*query) return 0;
+  CHARRANGE sel;
+  SendMessageW(g_re, EM_EXGETSEL, 0, (LPARAM)&sel);
+  int down = (flags & FR_DOWN) != 0, size = (int)wcslen(query);
+  LONG start = down ? sel.cpMax : sel.cpMin;
+  LONG len;
+  wchar_t *text = raw_text(&len);
+  if (!text) return 0;
+
+  /* A link's hidden RTF instruction precedes its label. Remove it for search
+     (including phrases across links), then map the result back to RichEdit. */
+  CHARRANGE *gaps = NULL;
+  int gapsUsed = 0;
+  if (!g_edit && g_links.n) {
+    gaps = malloc((size_t)g_links.n * sizeof *gaps);
+    if (!gaps) oom();
+    LONG out = 0, rawStart = start;
+    for (LONG i = 0; i < len;) {
+      if (gapsUsed < g_links.n && text[i] == 'H' && !wcsncmp(text + i, L"HYPERLINK \"", 11)) {
+        wchar_t *end = wcschr(text + i + 11, '"');
+        if (end) {
+          LONG next = (LONG)(end - text) + 1;
+          gaps[gapsUsed++] = (CHARRANGE){i, next};
+          if (i < rawStart) start -= (next < rawStart ? next : rawStart) - i;
+          i = next;
+          continue;
+        }
+      }
+      text[out++] = text[i++];
+    }
+    len = out;
+  }
+  if (start > len) start = len;
+  LONG pos = search_range(text, len, start, query, size, flags);
+  if (pos < 0 && start != (down ? 0 : len))
+    pos = search_range(text, len, down ? 0 : len, query, size, flags);
+  free(text);
+  if (pos >= 0) {
+    sel = (CHARRANGE){pos, pos + size};
+    for (int i = 0; i < gapsUsed; i++) {
+      LONG width = gaps[i].cpMax - gaps[i].cpMin;
+      if (sel.cpMin >= gaps[i].cpMin) sel.cpMin += width;
+      if (sel.cpMax > gaps[i].cpMin) sel.cpMax += width;
+    }
+    SendMessageW(g_re, EM_EXSETSEL, 0, (LPARAM)&sel);
+    SendMessageW(g_re, EM_SCROLLCARET, 0, 0);
+    uncover_match(sel);
+  }
+  free(gaps);
+  return pos >= 0;
+}
+
+static void cmd_find(void) {
+  wchar_t selected[ARRAYSIZE(findQuery)];
+  GETTEXTEX gt = { sizeof selected, GT_SELECTION | GT_NOHIDDENTEXT, 1200, NULL, NULL };
+  LRESULT n = SendMessageW(g_re, EM_GETTEXTEX, (WPARAM)&gt, (LPARAM)selected);
+  int useSelection = n > 0 && n < (LRESULT)ARRAYSIZE(selected) - 1 && !wcspbrk(selected, L"\r\n\v");
+  if (findDialog && GetActiveWindow() == findDialog) useSelection = 0;
+  if (useSelection) wcscpy(findQuery, selected);
+  if (!findDialog) {
+    findOptions.lStructSize = sizeof findOptions;
+    findOptions.hwndOwner = g_wnd;
+    findOptions.lpstrFindWhat = findQuery;
+    findOptions.wFindWhatLen = ARRAYSIZE(findQuery);
+    findOptions.Flags = FR_DOWN | (findOptions.Flags & (FR_MATCHCASE | FR_WHOLEWORD));
+    findDialog = FindTextW(&findOptions);
+    if (!findDialog) { MessageBeep(MB_ICONERROR); return; }
+  } else if (useSelection) SetDlgItemTextW(findDialog, edt1, findQuery);
+  SetActiveWindow(findDialog);
+  SetFocus(GetDlgItem(findDialog, edt1));
+  SendDlgItemMessageW(findDialog, edt1, EM_SETSEL, 0, -1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1957,7 +2275,7 @@ static void activate_url(const wchar_t *u) {
     return;
   }
   if (has_scheme(u, un) && _wcsnicmp(u, L"file:", 5)) {
-    show_err(L"Unsupported link type:\n%ls", u);
+    show_err(ui_text(L"Unsupported link type:\n%ls", L"Этот тип ссылки не поддерживается:\n%ls"), u);
     return;
   }
   wchar_t raw[PATHMAX], path[PATHMAX];
@@ -1965,16 +2283,17 @@ static void activate_url(const wchar_t *u) {
   raw[PATHMAX - 1] = 0;
   wchar_t *frag = wcschr(raw, '#');
   if (frag) *frag++ = 0;
-  if (!resolve_local(raw, (int)wcslen(raw), path, PATHMAX)) { show_err(L"Invalid link:\n%ls", u); return; }
+  if (!resolve_local(raw, (int)wcslen(raw), path, PATHMAX)) { show_err(ui_text(L"Invalid link:\n%ls", L"Неверная ссылка:\n%ls"), u); return; }
   DWORD at = GetFileAttributesW(path);
-  if (at == INVALID_FILE_ATTRIBUTES) { show_err(L"File not found:\n%ls", path); return; }
+  if (at == INVALID_FILE_ATTRIBUTES) { show_err(ui_text(L"File not found:\n%ls", L"Файл не найден:\n%ls"), path); return; }
   if (!(at & FILE_ATTRIBUTE_DIRECTORY) && (ends_with_i(path, L".md") || ends_with_i(path, L".markdown") || ends_with_i(path, L".mdown") ||
                                            ends_with_i(path, L".mkd") || ends_with_i(path, L".txt"))) {
     if (confirm_discard() && load_file(path) && frag && *frag) goto_anchor(frag);
     return;
   }
   wchar_t msg[PATHMAX + 128];
-  _snwprintf(msg, PATHMAX + 128, L"Open this item with the default Windows program?\n\n%ls", path);
+  _snwprintf(msg, PATHMAX + 128, ui_text(L"Open this item with the default Windows program?\n\n%ls",
+                                        L"Открыть в приложении по умолчанию?\n\n%ls"), path);
   msg[PATHMAX + 127] = 0;
   if (MessageBoxW(g_wnd, msg, APP_NAME, MB_YESNO | MB_ICONQUESTION) == IDYES)
     ShellExecuteW(g_wnd, L"open", path, NULL, NULL, SW_SHOWNORMAL);
@@ -2046,7 +2365,16 @@ static HFONT mkfontx(int pt10, int weight, int italic, int strike, const wchar_t
 }
 static HFONT mkfont(int pt10, int weight, const wchar_t *face) { return mkfontx(pt10, weight, 0, 0, face); }
 
-static COLORREF shade(COLORREF c, int pct) { return RGB(GetRValue(c) * pct / 100, GetGValue(c) * pct / 100, GetBValue(c) * pct / 100); }
+static void add_tooltip(HWND tip, HWND button, const wchar_t *caption) {
+  if (!tip || !button) return;
+  TTTOOLINFOW ti = {0};
+  ti.cbSize = sizeof ti;
+  ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+  ti.hwnd = g_wnd;
+  ti.uId = (UINT_PTR)button;
+  ti.lpszText = (LPWSTR)caption;
+  SendMessageW(tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+}
 
 /* hover effect: the button under the cursor is redrawn highlighted */
 static HWND g_hot;
@@ -2076,7 +2404,7 @@ static LRESULT CALLBACK btn_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id
   return DefSubclassProc(h, m, w, l);
 }
 
-#define BAR_BG (dark ? RGB(32, 32, 32) : RGB(246, 248, 250))
+#define BAR_BG colors.bar
 
 /* ------------------------------------------------------------------ */
 /* formatting bar (edit mode only)                                      */
@@ -2086,23 +2414,23 @@ static LRESULT CALLBACK btn_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id
 enum { ID_F_BOLD = 300, ID_F_ITALIC, ID_F_STRIKE, ID_F_MARK, ID_F_CODE, ID_F_H1, ID_F_H2, ID_F_H3,
        ID_F_UL, ID_F_OL, ID_F_TASK, ID_F_QUOTE, ID_F_LINK, ID_F_CODEBLOCK, ID_F_CLEAR, ID_F_LAST };
 enum { TF_BOLD, TF_ITAL, TF_STRIKE, TF_MONO, TF_SYM, TF_ICON, TF_COUNT };
-typedef struct { int id; const wchar_t *lab, *alt; int font, group; const wchar_t *tip; } Tool;
+typedef struct { int id; const wchar_t *lab, *alt; int font, group; const wchar_t *tip, *tip_ru; } Tool;
 static const Tool TOOLS[] = {
-  { ID_F_BOLD,      L"B",          NULL,   TF_BOLD,   0, L"Bold" },
-  { ID_F_ITALIC,    L"I",          NULL,   TF_ITAL,   0, L"Italic" },
-  { ID_F_STRIKE,    L"S",          NULL,   TF_STRIKE, 0, L"Strikethrough" },
-  { ID_F_MARK,      L"ab",         NULL,   TF_BOLD,   0, L"Highlight" },
-  { ID_F_CODE,      L"</>",        NULL,   TF_MONO,   0, L"Code" },
-  { ID_F_H1,        L"H1",         NULL,   TF_BOLD,   1, L"Heading 1" },
-  { ID_F_H2,        L"H2",         NULL,   TF_BOLD,   1, L"Heading 2" },
-  { ID_F_H3,        L"H3",         NULL,   TF_BOLD,   1, L"Heading 3" },
-  { ID_F_UL,        L"",     L"•", TF_ICON, 2, L"List" },
-  { ID_F_OL,        L"1.",         NULL,   TF_BOLD,   2, L"Numbered list" },
-  { ID_F_TASK,      L"☑",     NULL,   TF_SYM,    2, L"Task list" },
-  { ID_F_QUOTE,     L"❝",     NULL,   TF_SYM,    2, L"Quote" },
-  { ID_F_LINK,      L"",     L"\U0001F517", TF_ICON, 3, L"Link" },
-  { ID_F_CODEBLOCK, L"{ }",        NULL,   TF_MONO,   3, L"Code block" },
-  { ID_F_CLEAR,     L"T",          NULL,   TF_BOLD,   4, L"Clear formatting" },
+  { ID_F_BOLD,      L"B",          NULL,   TF_BOLD,   0, L"Bold", L"Полужирный" },
+  { ID_F_ITALIC,    L"I",          NULL,   TF_ITAL,   0, L"Italic", L"Курсив" },
+  { ID_F_STRIKE,    L"S",          NULL,   TF_STRIKE, 0, L"Strikethrough", L"Зачёркнутый" },
+  { ID_F_MARK,      L"ab",         NULL,   TF_BOLD,   0, L"Highlight", L"Выделить цветом" },
+  { ID_F_CODE,      L"</>",        NULL,   TF_MONO,   0, L"Code", L"Код" },
+  { ID_F_H1,        L"H1",         NULL,   TF_BOLD,   1, L"Heading 1", L"Заголовок 1" },
+  { ID_F_H2,        L"H2",         NULL,   TF_BOLD,   1, L"Heading 2", L"Заголовок 2" },
+  { ID_F_H3,        L"H3",         NULL,   TF_BOLD,   1, L"Heading 3", L"Заголовок 3" },
+  { ID_F_UL,        L"",     L"•", TF_ICON, 2, L"List", L"Маркированный список" },
+  { ID_F_OL,        L"1.",         NULL,   TF_BOLD,   2, L"Numbered list", L"Нумерованный список" },
+  { ID_F_TASK,      L"☑",     NULL,   TF_SYM,    2, L"Task list", L"Список задач" },
+  { ID_F_QUOTE,     L"❝",     NULL,   TF_SYM,    2, L"Quote", L"Цитата" },
+  { ID_F_LINK,      L"",     L"\U0001F517", TF_ICON, 3, L"Link", L"Ссылка" },
+  { ID_F_CODEBLOCK, L"{ }",        NULL,   TF_MONO,   3, L"Code block", L"Блок кода" },
+  { ID_F_CLEAR,     L"T",          NULL,   TF_BOLD,   4, L"Clear formatting", L"Очистить форматирование" },
 };
 #define NTOOLS ((int)(sizeof TOOLS / sizeof TOOLS[0]))
 #define TOOL_W 36
@@ -2126,8 +2454,9 @@ static void draw_tool(const DRAWITEMSTRUCT *d) {
   FillRect(dc, &r, bb);
   DeleteObject(bb);
   int hot = d->hwndItem == g_hot;
-  HBRUSH br = CreateSolidBrush((d->itemState & ODS_SELECTED) ? (dark ? RGB(56, 56, 56) : RGB(222, 228, 235)) : hot ? (dark ? RGB(64, 64, 64) : RGB(236, 241, 247)) : (dark ? RGB(39, 39, 39) : RGB(255, 255, 255)));
-  HPEN pen = CreatePen(PS_SOLID, 1, hot ? (dark ? RGB(133, 133, 133) : RGB(160, 172, 186)) : (dark ? RGB(71, 71, 71) : RGB(208, 215, 222)));
+  COLORREF fill = (d->itemState & ODS_SELECTED) ? colors.pressed : hot ? colors.hover : colors.bar;
+  HBRUSH br = CreateSolidBrush(fill);
+  HPEN pen = CreatePen(PS_SOLID, 1, fill);
   HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
   RoundRect(dc, r.left, r.top, r.right, r.bottom, S(6), S(6));
   SelectObject(dc, ob); SelectObject(dc, op);
@@ -2135,26 +2464,32 @@ static void draw_tool(const DRAWITEMSTRUCT *d) {
   if (t->id == ID_F_MARK) {
     RECT m = r;
     InflateRect(&m, -S(7), -S(7));
-    HBRUSH y = CreateSolidBrush((dark ? RGB(120, 86, 0) : RGB(255, 226, 110)));
+    HBRUSH y = CreateSolidBrush(colors.mark);
     FillRect(dc, &m, y);
     DeleteObject(y);
   }
   HFONT f = g_tf[t->font];
   const wchar_t *lab = t->lab;
+  if (ui_ru) {
+    if (t->id == ID_F_BOLD) lab = L"Ж";
+    if (t->id == ID_F_ITALIC) lab = L"К";
+    if (t->id == ID_F_STRIKE) lab = L"абв";
+    if (t->id == ID_F_MARK) lab = L"аб";
+  }
   if (t->font == TF_ICON) {
     if (g_fIcon) f = g_fIcon;
     else { f = g_tf[TF_SYM]; lab = t->alt; }
   }
   SelectObject(dc, f);
   SetBkMode(dc, TRANSPARENT);
-  SetTextColor(dc, (dark ? RGB(241, 241, 241) : RGB(31, 35, 40)));
+  SetTextColor(dc, colors.label);
   if (t->id == ID_F_CLEAR) {                  /* "T" icon with a red x in the corner */
     RECT tr = r;
     tr.right -= S(6);
     DrawTextW(dc, lab, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     RECT xr = { r.left + S(19), r.top + S(11), r.right - S(3), r.bottom - S(2) };
     SelectObject(dc, g_fBold);
-    SetTextColor(dc, (dark ? RGB(255, 133, 133) : RGB(207, 34, 46)));
+    SetTextColor(dc, colors.alert);
     DrawTextW(dc, L"×", 1, &xr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     return;
   }
@@ -2431,11 +2766,12 @@ static void fmt_link(void) {
   while (s1 > s0 && t[s1 - 1] == ' ') s1--;
   WBuf o = {0};
   wputc(&o, '[');
-  if (s1 > s0) wput(&o, t + s0, s1 - s0); else wput(&o, L"text", 4);
+  const wchar_t *placeholder = ui_text(L"text", L"текст");
+  int tl = s1 > s0 ? s1 - s0 : (int)wcslen(placeholder);
+  wput(&o, s1 > s0 ? t + s0 : placeholder, tl);
   wput(&o, L"](https://)", 11);
-  int tl = s1 > s0 ? s1 - s0 : 4;
   if (s1 > s0) replace_range(s0, s1, o.p, s0 + tl + 3, s0 + tl + 11);   /* selects the URL */
-  else replace_range(s0, s1, o.p, s0 + 1, s0 + 5);                       /* selects "text" */
+  else replace_range(s0, s1, o.p, s0 + 1, s0 + 1 + tl);                  /* selects placeholder */
   free(o.p); free(t);
 }
 
@@ -2772,25 +3108,23 @@ static void draw_button(const DRAWITEMSTRUCT *d) {
   HDC dc = d->hDC;
   RECT r = d->rcItem;
   COLORREF bg, fg, border;
-  const wchar_t *icon, *label, *hint = NULL;
+  const wchar_t *icon, *label = button_label(d->CtlID), *hint = NULL;
   HFONT lf = g_fUi;
   int hot = d->hwndItem == g_hot;
-  if (d->CtlID == ID_THEME) {
-    icon=L"\uE790"; label=L"\u0422\u0435\u043c\u0430";
+  if (d->CtlID == ID_ABOUT) {
+    icon = g_fIcon ? L"\uE946" : L"\u24D8";
+  } else if (d->CtlID == ID_THEME) {
+    icon = L"\uE790";
   } else if (d->CtlID == ID_TOGGLE) {
-    icon=g_edit ? L"\uE70F" : L"\uE890";
-    label=g_edit ? L"Edit" : L"View";
+    icon = g_edit ? L"\uE890" : L"\uE70F";
   } else if (d->CtlID == ID_OPEN) {
-    icon = L"\uE8E5"; label = L"Open"; hint = L"Ctrl+O";
+    icon = L"\uE8E5"; hint = L"Ctrl+O";
   } else {
-    icon = L"\uE74E"; label = L"Save"; hint = L"Ctrl+S";
+    icon = L"\uE74E"; hint = L"Ctrl+S";
   }
-  {
-    bg = hot ? (dark ? RGB(52, 52, 52) : RGB(240, 244, 248)) : (dark ? RGB(39, 39, 39) : RGB(255, 255, 255));
-    border = hot ? (dark ? RGB(116, 116, 116) : RGB(175, 184, 193)) : (dark ? RGB(71, 71, 71) : RGB(208, 215, 222));
-    fg = (dark ? RGB(241, 241, 241) : RGB(31, 35, 40));
-  }
-  if (d->itemState & ODS_SELECTED) { bg = shade(bg, 94); border = shade(border, 85); }
+  bg = (d->itemState & ODS_SELECTED) ? colors.pressed : hot ? colors.hover : colors.bar;
+  border = bg;
+  fg = colors.label;
   HBRUSH bb = CreateSolidBrush(BAR_BG);
   FillRect(dc, &r, bb);
   DeleteObject(bb);
@@ -2802,6 +3136,12 @@ static void draw_button(const DRAWITEMSTRUCT *d) {
   DeleteObject(br); DeleteObject(pen);
   SetBkMode(dc, TRANSPARENT);
   SetTextColor(dc, fg);
+  if (d->CtlID == ID_ABOUT) {
+    HGDIOBJ old = SelectObject(dc, g_fIcon ? g_fIcon : g_tf[TF_SYM]);
+    DrawTextW(dc, icon, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, old);
+    return;
+  }
   SIZE si = { 0, 0 }, sl, sh = { 0, 0 };
   int gap = 0, hgap = 0, ll = (int)wcslen(label), hl = hint ? (int)wcslen(hint) : 0;
   if (g_fIcon) { SelectObject(dc, g_fIcon); GetTextExtentPoint32W(dc, icon, 1, &si); gap = S(9); }
@@ -2815,7 +3155,7 @@ static void draw_button(const DRAWITEMSTRUCT *d) {
   TextOutW(dc, x, cy - sl.cy / 2, label, ll);
   if (hl) {   /* shortcut in a lighter shade next to the label */
     x += sl.cx + hgap;
-    SetTextColor(dc, dark ? RGB(188, 188, 188) : RGB(110, 119, 129));
+    SetTextColor(dc, colors.subtle);
     SelectObject(dc, g_fSmall);
     TextOutW(dc, x, cy - sh.cy / 2, hint, hl);
   }
@@ -2834,11 +3174,11 @@ static void paint_status(HWND h,HDC dc){
   RECT rc=status_rect(h);
   HBRUSH b=CreateSolidBrush(BAR_BG);
   FillRect(dc,&rc,b); DeleteObject(b);
-  b=CreateSolidBrush(dark?RGB(65,65,65):RGB(220,220,220));
+  b=CreateSolidBrush(colors.divider);
   RECT line=rc; line.bottom=line.top+1; FillRect(dc,&line,b);
   HGDIOBJ prev=SelectObject(dc,g_fSmall);
   SetBkMode(dc,TRANSPARENT);
-  SetTextColor(dc,dark?RGB(214,214,214):RGB(50,50,50));
+  SetTextColor(dc,colors.subtle);
   CHARRANGE sel={0};
   SendMessageW(g_re,EM_EXGETSEL,0,(LPARAM)&sel);
   int row=(int)SendMessageW(g_re,EM_EXLINEFROMCHAR,0,sel.cpMax);
@@ -2856,7 +3196,7 @@ static void paint_status(HWND h,HDC dc){
   DWORD n=0,d=0;
   SendMessageW(g_re,EM_GETZOOM,(WPARAM)&n,(LPARAM)&d);
   wchar_t a[96],z[32];
-  swprintf(a,96,L"\u0421\u0442\u0440. %d     \u0421\u0438\u043c\u0432\u043e\u043b\u043e\u0432: %u",row+1,charCount);
+  swprintf(a,96,ui_text(L"Ln %d     Characters: %u", L"Стр. %d     Символов: %u"),row+1,charCount);
   swprintf(z,32,L"%d%%",n&&d?MulDiv(n,100,d):100);
   static const wchar_t *enc[]={L"UTF-8",L"UTF-8 BOM",L"UTF-16 LE",L"ANSI"};
   const wchar_t *items[]={a,z,g_crlf?L"Windows (CRLF)":L"Unix (LF)",enc[g_enc]};
@@ -2877,7 +3217,7 @@ static void paint_bar(HWND h) {
   HBRUSH b = CreateSolidBrush(BAR_BG);
   FillRect(dc, &rc, b);
   DeleteObject(b);
-  b = CreateSolidBrush((dark ? RGB(71, 71, 71) : RGB(208, 215, 222)));
+  b = CreateSolidBrush(colors.divider);
   RECT ln = rc;
   ln.top = rc.bottom - 1;
   FillRect(dc, &ln, b);
@@ -2896,10 +3236,14 @@ static void layout(void) {
   RECT rc;
   GetClientRect(g_wnd, &rc);
   int bh = S(BAR_H), bt = S(BTN_H), y = (bh - bt) / 2, x = S(10);
-  MoveWindow(g_btnToggle, x, y, S(95), bt, TRUE); x += S(95) + S(12);
-  MoveWindow(g_btnOpen, x, y, S(127), bt, TRUE); x += S(127) + S(8);
-  MoveWindow(g_btnSave, x, y, S(127), bt, TRUE);
-  MoveWindow(themeBtn,rc.right-S(108),y,S(98),bt,TRUE);
+  int toggleW = S(ui_ru ? 140 : 95), openW = S(ui_ru ? 140 : 127), saveW = S(ui_ru ? 153 : 127);
+  MoveWindow(g_btnToggle, x, y, toggleW, bt, TRUE); x += toggleW + S(12);
+  MoveWindow(g_btnOpen, x, y, openW, bt, TRUE); x += openW + S(8);
+  MoveWindow(g_btnSave, x, y, saveW, bt, TRUE);
+  int aboutX = rc.right - S(10) - bt;
+  int themeX = maxi(x + saveW + S(2), aboutX - S(100));
+  MoveWindow(themeBtn, themeX, y, maxi(0, aboutX - S(2) - themeX), bt, TRUE);
+  MoveWindow(aboutBtn, aboutX, y, bt, bt, TRUE);
   int top = bh;
   if (g_edit) {                               /* second row: formatting bar */
     int ty = bh + (S(TB_H) - S(TOOL_H)) / 2, grp = 0;
@@ -2968,18 +3312,19 @@ static BOOL is_dark(void) {
 }
 
 static void apply_theme(HWND h){
-  if(!g_re || dark==is_dark()) return;
-  dark=!dark;
+  if(!g_re) return;
+  dark=is_dark();
+  read_palette();
   DwmSetWindowAttribute(h,20,&dark,sizeof dark);
   SetWindowTheme(g_re,dark?L"DarkMode_Explorer":L"Explorer",NULL);
-  SendMessageW(g_re,EM_SETBKGNDCOLOR,0,dark?RGB(39,39,39):RGB(255,255,255));
+  SendMessageW(g_re,EM_SETBKGNDCOLOR,0,colors.page);
   if(g_edit){
     LRESULT modified=SendMessageW(g_re,EM_GETMODIFY,0,0);
     g_loading=1;
     CHARFORMAT2W cf={0};
     cf.cbSize=sizeof cf;
     cf.dwMask=CFM_COLOR;
-    cf.crTextColor=dark?RGB(241,241,241):RGB(31,35,40);
+    cf.crTextColor=colors.ink;
     SendMessageW(g_re,EM_SETCHARFORMAT,SCF_DEFAULT,(LPARAM)&cf);
     SendMessageW(g_re,EM_SETCHARFORMAT,SCF_ALL,(LPARAM)&cf);
     SendMessageW(g_re,EM_SETMODIFY,modified,0);
@@ -2988,9 +3333,92 @@ static void apply_theme(HWND h){
   RedrawWindow(h,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_FRAME);
 }
 
+#define REPOSITORY_URL L"https://github.com/akkawa/MD-Reader"
+
+/* Keep the original copyright and permission notice available offline, even
+   when only MDReader.exe is distributed. RCDATA isn't NUL-terminated. */
+static wchar_t *license_text(void) {
+  HRSRC resource = FindResourceW(g_inst, L"MIT_LICENSE", RT_RCDATA);
+  if (!resource) return NULL;
+  DWORD bytes = SizeofResource(g_inst, resource);
+  HGLOBAL data = LoadResource(g_inst, resource);
+  const char *utf8 = data ? (const char *)LockResource(data) : NULL;
+  if (!utf8 || !bytes || bytes > INT_MAX) return NULL;
+  wchar_t *text = malloc(((size_t)bytes + 1) * sizeof *text);
+  if (!text) oom();
+  int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, (int)bytes, text, (int)bytes);
+  if (!n) { free(text); return NULL; }
+  text[n] = 0;
+  return text;
+}
+
+static void show_license(HWND parent) {
+  wchar_t *text = license_text();
+  if (!text) {
+    MessageBoxW(parent, ui_text(L"Could not load the license.", L"Не удалось загрузить лицензию."),
+                APP_NAME, MB_OK | MB_ICONERROR);
+    return;
+  }
+  TASKDIALOGCONFIG dialog = {0};
+  dialog.cbSize = sizeof dialog;
+  dialog.hwndParent = parent;
+  dialog.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
+  dialog.dwCommonButtons = TDCBF_OK_BUTTON;
+  dialog.pszWindowTitle = ui_text(L"MIT License", L"Лицензия MIT");
+  dialog.pszContent = text;
+  dialog.cxWidth = 320;
+  if (FAILED(TaskDialogIndirect(&dialog, NULL, NULL, NULL)))
+    MessageBoxW(parent, text, dialog.pszWindowTitle, MB_OK);
+  free(text);
+}
+
+static HRESULT CALLBACK about_event(HWND h, UINT message, WPARAM wp, LPARAM lp, LONG_PTR data) {
+  (void)wp; (void)data;
+  if (message == TDN_HYPERLINK_CLICKED && lp) {
+    const wchar_t *target = (const wchar_t *)lp;
+    if (!wcscmp(target, L"license")) show_license(h);
+    else if (!wcscmp(target, REPOSITORY_URL) &&
+             (INT_PTR)ShellExecuteW(h, L"open", REPOSITORY_URL, NULL, NULL, SW_SHOWNORMAL) <= 32)
+      MessageBoxW(h, ui_text(L"Could not open the repository:\n" REPOSITORY_URL,
+                             L"Не удалось открыть репозиторий:\n" REPOSITORY_URL), APP_NAME, MB_ICONERROR);
+  }
+  return S_OK;
+}
+
+static void show_about(HWND h) {
+  const wchar_t *title = button_label(ID_ABOUT);
+  const wchar_t *heading = APP_NAME L"  " MD_VERSION_STRING;
+  const wchar_t *details = ui_text(
+    L"Notepad for Markdown\n\nDeveloped by akkawa with OpenAI Codex.",
+    L"Блокнот для Markdown\n\nРазработчик: akkawa\nПри участии OpenAI Codex");
+  const wchar_t *links = ui_text(
+    L"<a href=\"" REPOSITORY_URL L"\">GitHub repository</a>   ·   <a href=\"license\">MIT License</a>",
+    L"<a href=\"" REPOSITORY_URL L"\">Репозиторий на GitHub</a>   ·   <a href=\"license\">Лицензия MIT</a>");
+  wchar_t content[512];
+  swprintf(content, ARRAYSIZE(content), L"%ls\n\n%ls", details, links);
+  TASKDIALOGCONFIG dialog = {0};
+  dialog.cbSize = sizeof dialog;
+  dialog.hwndParent = h;
+  dialog.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION |
+                   TDF_USE_HICON_MAIN | TDF_ENABLE_HYPERLINKS;
+  dialog.hMainIcon = (HICON)GetClassLongPtrW(h, GCLP_HICON);
+  dialog.dwCommonButtons = TDCBF_OK_BUTTON;
+  dialog.pszWindowTitle = title;
+  dialog.pszMainInstruction = heading;
+  dialog.pszContent = content;
+  dialog.pfCallback = about_event;
+  if (FAILED(TaskDialogIndirect(&dialog, NULL, NULL, NULL))) {
+    wchar_t text[512];
+    swprintf(text, ARRAYSIZE(text), L"%ls\n\n%ls\n\n" REPOSITORY_URL L"\nMIT · © 2026 Luigi Ciccone", heading, details);
+    MessageBoxW(h, text, title, MB_OK | MB_ICONINFORMATION);
+  }
+}
+
 static void theme_menu(HWND h){
   HMENU menu=CreatePopupMenu();
-  for(UINT i=0;i<3;i++) AppendMenuW(menu,MF_STRING,i+1,themeNames[i]);
+  AppendMenuW(menu, MF_STRING, 1, ui_text(L"&System", L"&Системная"));
+  AppendMenuW(menu, MF_STRING, 2, ui_text(L"&Light", L"С&ветлая"));
+  AppendMenuW(menu, MF_STRING, 3, ui_text(L"&Dark", L"&Тёмная"));
   CheckMenuRadioItem(menu,1,3,theme+1,MF_BYCOMMAND);
   RECT rc;GetWindowRect(themeBtn,&rc);
   int id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTALIGN|TPM_NONOTIFY,rc.right,rc.bottom,0,h,NULL);
@@ -3004,17 +3432,28 @@ static void theme_menu(HWND h){
 }
 
 static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+  if (findMessage && msg == findMessage && lp == (LPARAM)&findOptions) {
+    if (findOptions.Flags & FR_DIALOGTERM) {
+      findDialog = NULL;
+      SetFocus(g_re);
+    } else if ((findOptions.Flags & FR_FINDNEXT) && !find_next(findQuery, findOptions.Flags)) {
+      MessageBoxW(findDialog, ui_text(L"Text not found.", L"Текст не найден."), APP_NAME, MB_OK | MB_ICONINFORMATION);
+    }
+    return 0;
+  }
   switch (msg) {
   case WM_CREATE: {
+    read_palette();
     g_wnd = h;
+    findMessage = RegisterWindowMessageW(FINDMSGSTRINGW);
     g_fUi = mkfont(100, FW_NORMAL, L"Segoe UI");
     g_fBold = mkfont(100, FW_BOLD, L"Segoe UI");
     g_fSmall = mkfont(90, FW_NORMAL, L"Segoe UI");
     if (font_exists(L"Segoe Fluent Icons")) g_fIcon = mkfont(115, FW_NORMAL, L"Segoe Fluent Icons");
     else if (font_exists(L"Segoe MDL2 Assets")) g_fIcon = mkfont(115, FW_NORMAL, L"Segoe MDL2 Assets");
-    g_btnToggle = CreateWindowW(L"BUTTON", L"Edit", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, h, (HMENU)(INT_PTR)ID_TOGGLE, g_inst, NULL);
-    g_btnOpen = CreateWindowW(L"BUTTON", L"Open", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, h, (HMENU)(INT_PTR)ID_OPEN, g_inst, NULL);
-    g_btnSave = CreateWindowW(L"BUTTON", L"Save", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, h, (HMENU)(INT_PTR)ID_SAVE, g_inst, NULL);
+    g_btnToggle = CreateWindowW(L"BUTTON", button_label(ID_TOGGLE), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, h, (HMENU)(INT_PTR)ID_TOGGLE, g_inst, NULL);
+    g_btnOpen = CreateWindowW(L"BUTTON", button_label(ID_OPEN), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, h, (HMENU)(INT_PTR)ID_OPEN, g_inst, NULL);
+    g_btnSave = CreateWindowW(L"BUTTON", button_label(ID_SAVE), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, h, (HMENU)(INT_PTR)ID_SAVE, g_inst, NULL);
     g_tf[TF_BOLD] = mkfontx(110, FW_BOLD, 0, 0, L"Segoe UI");
     g_tf[TF_ITAL] = mkfontx(115, FW_SEMIBOLD, 1, 0, L"Georgia");
     g_tf[TF_STRIKE] = mkfontx(110, FW_SEMIBOLD, 0, 1, L"Segoe UI");
@@ -3024,32 +3463,28 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     HWND tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
                                CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, h, NULL, g_inst, NULL);
     for (int k = 0; k < NTOOLS; k++) {
-      g_tools[k] = CreateWindowW(L"BUTTON", TOOLS[k].tip, WS_CHILD | BS_OWNERDRAW, 0, 0, 0, 0, h, (HMENU)(INT_PTR)TOOLS[k].id, g_inst, NULL);
-      if (tip) {
-        TTTOOLINFOW ti;
-        memset(&ti, 0, sizeof ti);
-        ti.cbSize = sizeof ti;
-        ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
-        ti.hwnd = h;
-        ti.uId = (UINT_PTR)g_tools[k];
-        ti.lpszText = (LPWSTR)TOOLS[k].tip;
-        SendMessageW(tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
-      }
+      const wchar_t *caption = ui_text(TOOLS[k].tip, TOOLS[k].tip_ru);
+      g_tools[k] = CreateWindowW(L"BUTTON", caption, WS_CHILD | BS_OWNERDRAW, 0, 0, 0, 0, h, (HMENU)(INT_PTR)TOOLS[k].id, g_inst, NULL);
+      add_tooltip(tip, g_tools[k], caption);
       SetWindowSubclass(g_tools[k], btn_proc, 1, 0);
     }
     SetWindowSubclass(g_btnToggle, btn_proc, 1, 0);
     SetWindowSubclass(g_btnOpen, btn_proc, 1, 0);
     SetWindowSubclass(g_btnSave, btn_proc, 1, 0);
-    themeBtn=CreateWindowW(L"BUTTON",L"\u0422\u0435\u043c\u0430",WS_CHILD|WS_VISIBLE|BS_OWNERDRAW,0,0,0,0,h,(HMENU)(INT_PTR)ID_THEME,g_inst,NULL);
+    themeBtn=CreateWindowW(L"BUTTON",button_label(ID_THEME),WS_CHILD|WS_VISIBLE|BS_OWNERDRAW,0,0,0,0,h,(HMENU)(INT_PTR)ID_THEME,g_inst,NULL);
     SetWindowSubclass(themeBtn,btn_proc,1,0);
+    aboutBtn = CreateWindowW(L"BUTTON", button_label(ID_ABOUT), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                             0, 0, 0, 0, h, (HMENU)(INT_PTR)ID_ABOUT, g_inst, NULL);
+    add_tooltip(tip, aboutBtn, button_label(ID_ABOUT));
+    SetWindowSubclass(aboutBtn, btn_proc, 1, 0);
     g_re = CreateWindowExW(0, MSFTEDIT_CLASS, L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL | ES_DISABLENOSCROLL,
                            0, 0, 0, 0, h, (HMENU)(INT_PTR)ID_EDIT, g_inst, NULL);
-    if (!g_re) { MessageBoxW(h, L"Could not create the RichEdit control.", APP_NAME, MB_ICONERROR); return -1; }
+    if (!g_re) { MessageBoxW(h, ui_text(L"Could not create the RichEdit control.", L"Не удалось создать поле редактирования RichEdit."), APP_NAME, MB_ICONERROR); return -1; }
     SendMessageW(g_re, EM_EXLIMITTEXT, 0, 0x7FFFFFFE);
     SendMessageW(g_re, EM_SETEVENTMASK, 0, ENM_SELCHANGE | ENM_CHANGE | ENM_LINK | ENM_DROPFILES);
     SendMessageW(g_re, EM_AUTOURLDETECT, 0, 0);
     SendMessageW(g_re, EM_SETTYPOGRAPHYOPTIONS, TO_ADVANCEDTYPOGRAPHY, TO_ADVANCEDTYPOGRAPHY);
-    SendMessageW(g_re, EM_SETBKGNDCOLOR, 0, (dark ? RGB(39, 39, 39) : RGB(255, 255, 255)));
+    SendMessageW(g_re, EM_SETBKGNDCOLOR, 0, colors.page);
     SendMessageW(g_re, EM_SETEDITSTYLE, SES_HIDEGRIDLINES, SES_HIDEGRIDLINES);
     g_reProc = (WNDPROC)SetWindowLongPtrW(g_re, GWLP_WNDPROC, (LONG_PTR)re_proc);
     DragAcceptFiles(g_re, TRUE);
@@ -3081,11 +3516,13 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     switch (LOWORD(wp)) {
     case ID_THEME: theme_menu(h); return 0;
+    case ID_ABOUT: show_about(h); SetFocus(g_re); return 0;
     case ID_TOGGLE: toggle_mode(); return 0;
+    case ID_FIND: cmd_find(); return 0;
     case ID_OPEN: cmd_open(); SetFocus(g_re); return 0;
     case ID_SAVE: cmd_save(0); SetFocus(g_re); return 0;
     case ID_EDIT:
-      if(HIWORD(wp)==EN_CHANGE && g_edit && !g_loading){ countStale=1; refresh_status(); }
+      if(HIWORD(wp)==EN_CHANGE && g_edit && !g_loading){ canReturn=0; countStale=1; refresh_status(); }
       if (HIWORD(wp) == EN_CHANGE && g_edit && !g_loading && !g_dirty) { g_dirty = 1; update_title(); }
       return 0;
     }
@@ -3115,7 +3552,8 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   case WM_APP + 1: run_test(); return 0;
 #endif
   case WM_SETFOCUS: SetFocus(g_re); return 0;
-  case WM_SETTINGCHANGE: if(!theme && g_src) apply_theme(h); break;
+  case WM_SYSCOLORCHANGE: if (g_src) apply_theme(h); break;
+  case WM_SETTINGCHANGE: if (!theme && g_src && dark != is_dark()) apply_theme(h); break;
   case WM_CLOSE:
     if (confirm_discard()) { save_position(h); DestroyWindow(h); }
     return 0;
@@ -3124,15 +3562,25 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(h, msg, wp, lp);
 }
 
+static HACCEL create_shortcuts(void) {
+  ACCEL acc[] = {
+    { FVIRTKEY | FCONTROL, 'F', ID_FIND },
+    { FVIRTKEY | FCONTROL, 'O', ID_OPEN },
+    { FVIRTKEY | FCONTROL, 'S', ID_SAVE },
+  };
+  return CreateAcceleratorTableW(acc, (int)ARRAYSIZE(acc));
+}
+
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show) {
   (void)hp; (void)cmd;
+  set_ui_language(GetUserDefaultUILanguage());
   DWORD cb=sizeof theme;
   if(RegGetValueW(HKEY_CURRENT_USER,placementKey,L"Theme",RRF_RT_REG_DWORD,NULL,&theme,&cb)!=ERROR_SUCCESS || theme>2) theme=0;
   dark=is_dark();
   g_inst = hi;
   INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_WIN95_CLASSES };
   InitCommonControlsEx(&icc);
-  if (!LoadLibraryW(L"Msftedit.dll")) { MessageBoxW(NULL, L"Msftedit.dll not found.", APP_NAME, MB_ICONERROR); return 1; }
+  if (!LoadLibraryW(L"Msftedit.dll")) { MessageBoxW(NULL, ui_text(L"Msftedit.dll not found.", L"Не удалось загрузить Msftedit.dll."), APP_NAME, MB_ICONERROR); return 1; }
   HDC dc = GetDC(NULL);
   g_dpi = GetDeviceCaps(dc, LOGPIXELSY);
   ReleaseDC(NULL, dc);
@@ -3142,9 +3590,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show) {
   wc.cbSize = sizeof wc;
   wc.lpfnWndProc = wnd_proc;
   wc.hInstance = hi;
-  wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
-  wc.hIconSm = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
-  /* Use the local Windows TXT icon, keeping the project icon as fallback. */
+  /* Use the local Windows TXT icon, falling back to the system default. */
   wchar_t lib[MAX_PATH];
   UINT n=GetSystemDirectoryW(lib,MAX_PATH);
   if(n && n+16<MAX_PATH){
@@ -3193,13 +3639,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show) {
   PostMessageW(h, WM_APP + 1, 0, 0);
 #endif
 
-  ACCEL acc[] = {
-    { FVIRTKEY | FCONTROL, 'O', ID_OPEN },
-    { FVIRTKEY | FCONTROL, 'S', ID_SAVE },
-  };
-  HACCEL ha = CreateAcceleratorTableW(acc, (int)(sizeof acc / sizeof acc[0]));
+  HACCEL ha = create_shortcuts();
   MSG m;
   while (GetMessageW(&m, NULL, 0, 0) > 0) {
+    if (findDialog && IsDialogMessageW(findDialog, &m)) continue;
     if (!TranslateAcceleratorW(h, ha, &m)) {
       TranslateMessage(&m);
       DispatchMessageW(&m);
