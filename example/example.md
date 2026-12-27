@@ -110,9 +110,7 @@ SELECT ITEM.ITEM_CD
 - Bare URL: https://www.markdownguide.org
 - Link to another file: [Read Me](readme.md)
 
-Local image:
-
-![Example image](image.png)
+Local image syntax: `![Example image](image.png)`
 
 Remote image (becomes a link): ![Remote logo](https://example.com/logo.svg)
 
