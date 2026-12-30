@@ -8,9 +8,6 @@
 #ifndef UNICODE
 #define UNICODE
 #endif
-#ifndef _UNICODE
-#define _UNICODE
-#endif
 #define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -19,13 +16,18 @@
 #include <dlgs.h>
 #include <shellapi.h>
 #include <commctrl.h>
+#include <dwmapi.h>
+#include <uxtheme.h>
+#include <vssym32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
 #include <ctype.h>
+#include <math.h>
 #include <wchar.h>
 #include <wctype.h>
+#include "../res/resource.h"
 #include "../res/version.h"
 
 #ifndef MSFTEDIT_CLASS
@@ -40,11 +42,34 @@ enum { ENC_UTF8, ENC_UTF8BOM, ENC_UTF16, ENC_ANSI };
 /* ------------------------------------------------------------------ */
 /* global state                                                         */
 /* ------------------------------------------------------------------ */
-#include <dwmapi.h>
-#include <uxtheme.h>
+/* Visual styles are optional. Do not make UxTheme an import of the EXE. */
+static struct {
+  HMODULE module;
+  HRESULT (WINAPI *set)(HWND, LPCWSTR, LPCWSTR);
+  HTHEME (WINAPI *open)(HWND, LPCWSTR);
+  HRESULT (WINAPI *color)(HTHEME, int, int, int, COLORREF *);
+  HRESULT (WINAPI *close)(HTHEME);
+} ux;
+
+static void load_theme_api(void) {
+  HMODULE module = LoadLibraryExW(L"uxtheme.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!module) return;
+  ux.module = module;
+  ux.set = (void *)GetProcAddress(module, "SetWindowTheme");
+  ux.open = (void *)GetProcAddress(module, "OpenThemeData");
+  ux.color = (void *)GetProcAddress(module, "GetThemeColor");
+  ux.close = (void *)GetProcAddress(module, "CloseThemeData");
+}
+
+static void window_theme(HWND h, const wchar_t *style) {
+  if (h && ux.set) ux.set(h, style, style && !*style ? L"" : NULL);
+}
+
 static BOOL dark;
 static DWORD theme;
-static HWND themeBtn, aboutBtn;
+static HWND g_mainBar, g_sideBar, g_formatBar, g_status;
+static BOOL darkControls, highContrast;
+static int barHeight, buttonHeight, formatHeight, separatorSpace;
 static int countStale=1;
 static unsigned charCount;
 /* Follow the user's Windows display language, not the input layout or region.
@@ -80,22 +105,19 @@ static void show_reader(HWND h,int show) {
   ShowWindow(h,show);
 }
 static HINSTANCE g_inst;
-static HWND g_wnd, g_re, g_btnToggle, g_btnOpen, g_btnSave;
-static HFONT g_fUi, g_fBold, g_fIcon, g_fSmall;
+static HWND g_wnd, g_re;
+static HFONT g_fUi, g_fBold, g_fSmall;
 static int g_dpi = 96;
 static wchar_t g_path[PATHMAX], g_dir[PATHMAX];
 static wchar_t *g_src;              /* Markdown text (lines separated by \n) */
 static int g_edit, g_dirty, g_loading, g_crlf = 1, g_enc = ENC_UTF8;
-static int g_widthdep, g_renderW, g_inSizeMove, g_wasMax;
+static int g_renderW, g_inSizeMove, g_wasMax;
 static WNDPROC g_reProc;
 #ifndef SES_HIDEGRIDLINES
 #define SES_HIDEGRIDLINES 0x00020000
 #endif
 
 #define S(x) MulDiv((x), g_dpi, 96)
-#define BAR_H 40
-#define STATUS_H 25
-#define BTN_H 29
 #define MARGIN 30
 
 /* ------------------------------------------------------------------ */
@@ -1384,7 +1406,7 @@ static void blocks(R *r, Sl *L, int n, int li) {
 
 /* Shared colors for the window, editor and Markdown preview. */
 typedef struct {
-  COLORREF page, ink, bar, label, subtle, divider, hover, pressed, mark, alert;
+  COLORREF page, ink, bar, label, subtle, divider, hover, pressed, mark, alert, accent;
   COLORREF rtf[19];
 } Palette;
 static Palette colors;
@@ -1396,28 +1418,88 @@ static COLORREF blend(COLORREF a, COLORREF b, int percent) {
              (p*GetBValue(a)+percent*GetBValue(b)+50)/100);
 }
 
-static void read_palette(void) {
+static COLORREF system_accent(void) {
+  /* The saved accent is ABGR. The public DWM API returns the composition
+     window color (ARGB), which can be darker than the user's choice. */
+  DWORD value, size = sizeof value;
+  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM",
+                   L"AccentColor", RRF_RT_REG_DWORD, NULL, &value, &size) == ERROR_SUCCESS)
+    return value & 0x00ffffff;
+  BOOL opaque;
+  if (SUCCEEDED(DwmGetColorizationColor(&value, &opaque)))
+    return RGB(value >> 16, value >> 8, value);
+  return GetSysColor(COLOR_HOTLIGHT);
+}
+
+static double linear_channel(BYTE channel) {
+  double c = channel / 255.0;
+  return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+
+static double luminance(COLORREF c) {
+  return 0.2126 * linear_channel(GetRValue(c)) + 0.7152 * linear_channel(GetGValue(c)) +
+         0.0722 * linear_channel(GetBValue(c));
+}
+
+/* Keep accent text legible even on the shaded rows of Markdown tables. */
+static COLORREF link_color(COLORREF accent, COLORREF paper, COLORREF ink, BOOL dim) {
+  double bg = luminance(blend(paper, ink, 7)) + 0.05;
+  for (int i = dim ? 32 : 0; i < 100; i += 4) {
+    COLORREF link = blend(accent, ink, i);
+    double fg = luminance(link) + 0.05;
+    if (dim ? fg >= 4.5 * bg : bg >= 4.5 * fg) return link;
+  }
+  return ink;
+}
+
+/* Named dark visual styles vary with the installed Windows theme. Accept a
+   foreground/background pair only if it actually describes a dark surface. */
+static void dark_pair(const wchar_t *name, int background, int text, COLORREF *paper, COLORREF *ink) {
+  if (!ux.open || !ux.color || !ux.close) return;
+  HTHEME style = ux.open(NULL, name);
+  if (!style) return;
+  COLORREF bg, fg;
+  BOOL ok = SUCCEEDED(ux.color(style, background, 1, TMT_FILLCOLOR, &bg)) &&
+            SUCCEEDED(ux.color(style, text, 1, TMT_TEXTCOLOR, &fg)) &&
+            GetRValue(bg) + GetGValue(bg) + GetBValue(bg) < 3*112 &&
+            GetRValue(fg) + GetGValue(fg) + GetBValue(fg) > 3*176;
+  ux.close(style);
+  if (ok) { *paper = bg; *ink = fg; }
+}
+
+static void set_palette(COLORREF accent, BOOL contrast) {
   COLORREF bg = GetSysColor(COLOR_WINDOW), fg = GetSysColor(COLOR_WINDOWTEXT);
-  COLORREF accent = GetSysColor(COLOR_HOTLIGHT);
-  HIGHCONTRASTW hc = {0}; hc.cbSize = sizeof hc;
-  int contrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0) &&
-                 (hc.dwFlags & HCF_HIGHCONTRASTON);
   int dim = dark && !contrast;
-  /* Legacy GetSysColor exposes light colors even in dark app mode.
-     Use the system endpoints to build a dark neutral ramp. */
-  colors.page = dim ? blend(fg, bg, 12) : bg;
-  colors.ink  = dim ? bg : fg;
-  colors.bar  = dim ? blend(fg, bg, 9) : GetSysColor(COLOR_BTNFACE);
-  colors.label = dim ? blend(bg, fg, 5) : GetSysColor(COLOR_BTNTEXT);
+  highContrast = contrast;
+  darkControls = dim;
+  colors.accent = contrast ? GetSysColor(COLOR_HOTLIGHT) : accent;
+  if (dim) {
+    /* Seed the same raw colors returned by the Windows dark visual styles.
+       A missing class or API leaves its pair intact. All derived colors,
+       including the toolbar adjustment, use the same path either way. */
+    colors.bar = RGB(56, 56, 56);
+    colors.page = RGB(33, 33, 33);
+    colors.label = colors.ink = RGB(255, 255, 255);
+    dark_pair(L"DarkMode::Toolbar", TP_BUTTON, TP_BUTTON, &colors.bar, &colors.label);
+    dark_pair(L"DarkMode_Explorer::Edit", EP_BACKGROUND, EP_EDITTEXT, &colors.page, &colors.ink);
+    /* Explorer's command strip is darker than the classic Toolbar surface. */
+    colors.bar = blend(fg, colors.bar, 45);
+  } else {
+    colors.page = bg;
+    colors.ink = fg;
+    colors.bar = GetSysColor(COLOR_BTNFACE);
+    colors.label = GetSysColor(COLOR_BTNTEXT);
+  }
   colors.subtle = contrast ? colors.label : blend(colors.bar, colors.label, 68);
   colors.divider = contrast ? colors.label : blend(colors.bar, colors.label, 13);
-  colors.hover = contrast ? colors.bar : blend(colors.bar, colors.label, dim ? 10 : 6);
-  colors.pressed = contrast ? colors.bar : blend(colors.bar, colors.label, dim ? 16 : 11);
+  /* Explorer uses a neutral overlay: #191919 becomes #272727 on hover. */
+  colors.hover = contrast ? colors.bar : blend(colors.bar, colors.label, dim ? 6 : 4);
+  colors.pressed = contrast ? colors.bar : blend(colors.bar, colors.label, dim ? 10 : 7);
   colors.mark = contrast ? bg : dim ? RGB(103,82,18) : RGB(255,239,153);
   colors.alert = contrast ? fg : dim ? RGB(255,153,164) : RGB(173,26,31);
 
   COLORREF ink = colors.ink, paper = colors.page;
-  COLORREF link = dim ? blend(accent, bg, 46) : accent;
+  COLORREF link = contrast ? colors.accent : link_color(accent, paper, ink, dim);
   COLORREF muted = contrast ? ink : blend(paper, ink, 71);
   COLORREF edge = contrast ? ink : blend(paper, ink, 17);
   COLORREF block = contrast ? paper : blend(paper, ink, 5);
@@ -1433,6 +1515,13 @@ static void read_palette(void) {
   };
   _Static_assert(ARRAYSIZE(colors.rtf) == ARRAYSIZE(rtf), "RTF palette size");
   memcpy(colors.rtf, rtf, sizeof rtf);
+}
+
+static void read_palette(void) {
+  HIGHCONTRASTW hc = { .cbSize = sizeof hc };
+  BOOL contrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0) &&
+                  (hc.dwFlags & HCF_HIGHCONTRASTON);
+  set_palette(contrast ? 0 : system_accent(), contrast);
 }
 
 static const char RTF_HEAD[] =
@@ -1532,15 +1621,6 @@ static char *md_to_rtf(const wchar_t *src, int avail, size_t *outlen) {
 /* ------------------------------------------------------------------ */
 /* file                                                                 */
 /* ------------------------------------------------------------------ */
-#ifdef MDR_TEST
-static void tlog(const wchar_t *fmt, ...) {
-  FILE *f = _wfopen(L"mdr_test.log", L"a, ccs=UTF-8");
-  if (!f) return;
-  va_list a; va_start(a, fmt); vfwprintf(f, fmt, a); va_end(a);
-  fputwc(L'\n', f); fclose(f);
-}
-#endif
-
 static void show_err(const wchar_t *fmt, const wchar_t *arg) {
   wchar_t msg[PATHMAX + 256];
   _snwprintf(msg, PATHMAX + 256, fmt, arg);
@@ -1592,24 +1672,42 @@ static void update_title(void) {
   _snwprintf(t, PATHMAX + 64, L"%ls%ls \u2014 %ls", g_dirty ? L"\u25CF " : L"", name, APP_NAME);
   t[PATHMAX + 63] = 0;
   SetWindowTextW(g_wnd, t);
-  InvalidateRect(g_btnSave, NULL, FALSE);
 }
 
-static wchar_t *editor_text(void) {
+/* Use CR for formatting, LF for Markdown, or zero for the raw RichEdit
+   offsets used in search and position mapping. Only an empty raw read
+   returns NULL: an empty editor still needs a writable string. */
+static wchar_t *control_text(wchar_t newline, LONG *length) {
   GETTEXTLENGTHEX gl = { GTL_NUMCHARS | GTL_PRECISE, 1200 };
   LRESULT len = SendMessageW(g_re, EM_GETTEXTLENGTHEX, (WPARAM)&gl, 0);
+  if (len <= 0 && !newline) return NULL;
   if (len < 0) len = 0;
-  wchar_t *b = (wchar_t *)malloc(((size_t)len + 2) * sizeof(wchar_t));
+  wchar_t *b = malloc(((size_t)len + 1) * sizeof *b);
   if (!b) oom();
-  GETTEXTEX gt;
-  memset(&gt, 0, sizeof gt);
-  gt.cb = (DWORD)(((size_t)len + 1) * sizeof(wchar_t));
-  gt.flags = GT_DEFAULT;
-  gt.codepage = 1200;
+  GETTEXTEX gt = { (DWORD)((len + 1) * sizeof *b), newline ? GT_DEFAULT : GT_RAWTEXT, 1200, NULL, NULL };
   LRESULT got = SendMessageW(g_re, EM_GETTEXTEX, (WPARAM)&gt, (LPARAM)b);
   if (got < 0) got = 0;
   b[got] = 0;
-  for (LRESULT i = 0; i < got; i++) if (b[i] == '\r' || b[i] == '\v') b[i] = '\n';
+  if (newline) {
+    for (LRESULT i = 0; i < got; i++)
+      if (b[i] == '\r' || b[i] == '\v') b[i] = newline;
+  }
+  if (length) *length = (LONG)got;
+  return b;
+}
+
+static wchar_t *editor_text(void) {
+  return control_text('\n', NULL);
+}
+
+static wchar_t *raw_text(LONG *length) {
+  return control_text(0, length);
+}
+
+static wchar_t *re_text(int *len) {
+  LONG n;
+  wchar_t *b = control_text('\r', &n);
+  *len = (int)n;
   return b;
 }
 
@@ -1715,13 +1813,12 @@ static void set_rect(void) {
   GetClientRect(g_re, &rc);
   int m = S(MARGIN);
   if (rc.right > 3 * m) { rc.left += m; rc.right -= m; }
-  rc.top += S(12);
+  /* A top inset here would clip every line as it scrolls under the toolbar. */
   SendMessageW(g_re, EM_SETRECT, 0, (LPARAM)&rc);
 }
 
 static void layout(void);
-static void tools_show(int show);
-#define TB_H 42
+static void refresh_status(void);
 
 /* RichEdit counts hidden field instructions and table boundaries in character
    offsets. Compare its raw text with the actual source, in document order, so
@@ -1754,7 +1851,7 @@ static ReadingPlace reading_place(void) {
     if (p.anchor < 0) p.anchor = 0;
     y = char_y(p.anchor);
   }
-  p.y = y + (g_edit ? S(TB_H) : 0);
+  p.y = y + (g_edit ? formatHeight : 0);
   return p;
 }
 
@@ -1762,7 +1859,7 @@ static void restore_place(ReadingPlace p) {
   SendMessageW(g_re, EM_EXSETSEL, 0, (LPARAM)&p.sel);
   RECT r;
   SendMessageW(g_re, EM_GETRECT, 0, (LPARAM)&r);
-  int target = p.y - (g_edit ? S(TB_H) : 0);
+  int target = p.y - (g_edit ? formatHeight : 0);
   if (target < r.top) target = r.top;
   if (target >= r.bottom) target = r.bottom - 1;
   /* Measure after selection, focus and toolbar layout, all of which may scroll. */
@@ -1855,19 +1952,6 @@ static LONG map_offset(const wchar_t *view, LONG cp, int toEdit) {
   return mapped;
 }
 
-static wchar_t *raw_text(LONG *length) {
-  GETTEXTLENGTHEX gl = { GTL_NUMCHARS | GTL_PRECISE, 1200 };
-  LRESULT n = SendMessageW(g_re, EM_GETTEXTLENGTHEX, (WPARAM)&gl, 0);
-  if (n <= 0) return NULL;
-  wchar_t *v = malloc(((size_t)n + 1) * sizeof *v);
-  if (!v) oom();
-  GETTEXTEX gt = { (DWORD)((n + 1) * sizeof *v), GT_RAWTEXT, 1200, NULL, NULL };
-  LRESULT got = SendMessageW(g_re, EM_GETTEXTEX, (WPARAM)&gt, (LPARAM)v);
-  *length = got > 0 ? (LONG)got : 0;
-  v[*length] = 0;
-  return v;
-}
-
 static ReadingPlace convert_place(ReadingPlace p, int toEdit) {
   LONG n;
   wchar_t *v = raw_text(&n);
@@ -1884,9 +1968,13 @@ static ReadingPlace convert_place(ReadingPlace p, int toEdit) {
   return p;
 }
 
+static const wchar_t *toggle_action(int editing) {
+  return editing ? ui_text(L"View", L"Просмотр") : ui_text(L"Edit", L"Редактировать");
+}
+
 static const wchar_t *button_label(int id) {
   switch (id) {
-  case ID_TOGGLE: return g_edit ? ui_text(L"View", L"Просмотр") : ui_text(L"Edit", L"Редактировать");
+  case ID_TOGGLE: return toggle_action(g_edit);
   case ID_OPEN: return ui_text(L"Open", L"Открыть");
   case ID_SAVE: return ui_text(L"Save", L"Сохранить");
   case ID_THEME: return ui_text(L"Theme", L"Тема");
@@ -1896,14 +1984,12 @@ static const wchar_t *button_label(int id) {
 }
 
 static void ui_mode_changed(void) {
-  tools_show(g_edit);
+  TBBUTTONINFOW info = { .cbSize = sizeof info, .dwMask = TBIF_TEXT };
+  info.pszText = (LPWSTR)button_label(ID_TOGGLE);
+  SendMessageW(g_mainBar, TB_SETBUTTONINFOW, ID_TOGGLE, (LPARAM)&info);
   layout();
-  SetWindowTextW(g_btnToggle, button_label(ID_TOGGLE));
-  InvalidateRect(g_btnToggle, NULL, FALSE);
-  RECT rc;
-  GetClientRect(g_wnd, &rc);
-  rc.bottom = S(BAR_H) + S(TB_H);
-  InvalidateRect(g_wnd, &rc, FALSE);
+  ShowWindow(g_formatBar, g_edit ? SW_SHOWNA : SW_HIDE);
+  InvalidateRect(g_wnd, NULL, FALSE);
 }
 
 static void render_view(int keepScroll) {
@@ -1914,7 +2000,6 @@ static void render_view(int keepScroll) {
   const wchar_t *src = g_src ? g_src : L"";
   size_t len = 0;
   char *rtf = md_to_rtf(src, calc_avail(), &len);
-  g_widthdep = 1;
   g_renderW = re_width();
   g_loading = 1;
   SendMessageW(g_re, WM_SETREDRAW, FALSE, 0);
@@ -2032,11 +2117,11 @@ static int load_file(const wchar_t *path) {
   return 1;
 }
 
-static int cmd_save(int as) {
+static int cmd_save(void) {
   wchar_t p[PATHMAX];
   wcscpy(p, g_path);
-  if (as || !g_path[0]) {
-    if (!g_path[0]) wcscpy(p, ui_text(L"document.md", L"Документ.md"));
+  if (!g_path[0]) {
+    wcscpy(p, ui_text(L"document.md", L"Документ.md"));
     OPENFILENAMEW of;
     memset(&of, 0, sizeof of);
     of.lStructSize = sizeof of;
@@ -2054,6 +2139,7 @@ static int cmd_save(int as) {
   set_path(p);
   g_dirty = 0;
   update_title();
+  refresh_status(); /* An ANSI save can promote the document to UTF-8. */
   return 1;
 }
 
@@ -2062,7 +2148,7 @@ static int confirm_discard(void) {
   int r = MessageBoxW(g_wnd, ui_text(L"The file has been modified.\nDo you want to save the changes?",
                                     L"Сохранить изменения в файле?"), APP_NAME, MB_YESNOCANCEL | MB_ICONWARNING);
   if (r == IDCANCEL) return 0;
-  if (r == IDYES) return cmd_save(0);
+  if (r == IDYES) return cmd_save();
   return 1;
 }
 
@@ -2263,11 +2349,6 @@ static int ends_with_i(const wchar_t *s, const wchar_t *e) {
 }
 
 static void activate_url(const wchar_t *u) {
-#ifdef MDR_TEST
-  tlog(L"  -> activate '%ls'", u);
-  if (u[0] == '#') goto_anchor(u + 1);
-  return;
-#endif
   if (u[0] == '#') { goto_anchor(u + 1); return; }
   int un = (int)wcslen(u);
   if (!_wcsnicmp(u, L"http://", 7) || !_wcsnicmp(u, L"https://", 8) || !_wcsnicmp(u, L"mailto:", 7) || !_wcsnicmp(u, L"ftp://", 6)) {
@@ -2322,9 +2403,6 @@ static void on_link(CHARRANGE cr) {
   TEXTRANGEW tr;
   tr.chrg.cpMin = a; tr.chrg.cpMax = b; tr.lpstrText = txt;
   int len = (int)SendMessageW(g_re, EM_GETTEXTRANGE, 0, (LPARAM)&tr);
-#ifdef MDR_TEST
-  tlog(L"  EN_LINK range=[%d,%d] text='%ls'", a, b, txt);
-#endif
   if (parse_hyperlink(txt, len, url, PATHMAX, NULL)) found = 1;
   if (!found && a > 0) {                     /* hidden instruction right before the text */
     static wchar_t prev[2100];
@@ -2365,47 +2443,6 @@ static HFONT mkfontx(int pt10, int weight, int italic, int strike, const wchar_t
 }
 static HFONT mkfont(int pt10, int weight, const wchar_t *face) { return mkfontx(pt10, weight, 0, 0, face); }
 
-static void add_tooltip(HWND tip, HWND button, const wchar_t *caption) {
-  if (!tip || !button) return;
-  TTTOOLINFOW ti = {0};
-  ti.cbSize = sizeof ti;
-  ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
-  ti.hwnd = g_wnd;
-  ti.uId = (UINT_PTR)button;
-  ti.lpszText = (LPWSTR)caption;
-  SendMessageW(tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
-}
-
-/* hover effect: the button under the cursor is redrawn highlighted */
-static HWND g_hot;
-static LRESULT CALLBACK btn_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref) {
-  (void)ref;
-  switch (m) {
-  case WM_MOUSEMOVE:
-    if (g_hot != h) {
-      HWND old = g_hot;
-      g_hot = h;
-      if (old) InvalidateRect(old, NULL, FALSE);
-      InvalidateRect(h, NULL, FALSE);
-      TRACKMOUSEEVENT tme = { sizeof tme, TME_LEAVE, h, 0 };
-      TrackMouseEvent(&tme);
-    }
-    break;
-  case WM_MOUSELEAVE:
-    if (g_hot == h) { g_hot = NULL; InvalidateRect(h, NULL, FALSE); }
-    break;
-  case WM_SETCURSOR:
-    SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_HAND));
-    return TRUE;
-  case WM_NCDESTROY:
-    RemoveWindowSubclass(h, btn_proc, id);
-    break;
-  }
-  return DefSubclassProc(h, m, w, l);
-}
-
-#define BAR_BG colors.bar
-
 /* ------------------------------------------------------------------ */
 /* formatting bar (edit mode only)                                      */
 /* Applies to the selection; without one, to the cursor's whole line.   */
@@ -2433,34 +2470,167 @@ static const Tool TOOLS[] = {
   { ID_F_CLEAR,     L"T",          NULL,   TF_BOLD,   4, L"Clear formatting", L"Очистить форматирование" },
 };
 #define NTOOLS ((int)(sizeof TOOLS / sizeof TOOLS[0]))
-#define TOOL_W 36
-#define TOOL_H 30
-static HWND g_tools[NTOOLS];
+_Static_assert(NTOOLS == ID_F_LAST - ID_F_BOLD, "Formatting command count");
 static HFONT g_tf[TF_COUNT];
-static int g_sepx[8], g_nsep;
+static const int mainActions[] = { ID_TOGGLE, ID_OPEN, ID_SAVE };
+static const int sideActions[] = { ID_THEME, ID_ABOUT };
+static int showHints, showGlyphs;
 
-static void tools_show(int show) {
-  if (!show) g_hot = NULL;
-  for (int k = 0; k < NTOOLS; k++) if (g_tools[k]) ShowWindow(g_tools[k], show ? SW_SHOWNA : SW_HIDE);
+static const wchar_t *command_label(int id) {
+  if (id >= ID_F_BOLD && id < ID_F_LAST) {
+    const Tool *tool = &TOOLS[id - ID_F_BOLD];
+    return ui_text(tool->tip, tool->tip_ru);
+  }
+  return button_label(id);
 }
 
-static void draw_tool(const DRAWITEMSTRUCT *d) {
-  const Tool *t = NULL;
-  for (int k = 0; k < NTOOLS; k++) if (TOOLS[k].id == (int)d->CtlID) t = &TOOLS[k];
-  if (!t) return;
-  HDC dc = d->hDC;
-  RECT r = d->rcItem;
-  HBRUSH bb = CreateSolidBrush(BAR_BG);
-  FillRect(dc, &r, bb);
-  DeleteObject(bb);
-  int hot = d->hwndItem == g_hot;
-  COLORREF fill = (d->itemState & ODS_SELECTED) ? colors.pressed : hot ? colors.hover : colors.bar;
-  HBRUSH br = CreateSolidBrush(fill);
-  HPEN pen = CreatePen(PS_SOLID, 1, fill);
-  HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
-  RoundRect(dc, r.left, r.top, r.right, r.bottom, S(6), S(6));
-  SelectObject(dc, ob); SelectObject(dc, op);
-  DeleteObject(br); DeleteObject(pen);
+/* Keep the common control's hit testing, text, accessibility and timers.
+   WinUI uses mouse hover time, not the Win32 double-click interval. */
+static void tooltip_delays(HWND tip) {
+  if (!tip) return;
+  UINT hover = 400, seconds = 5;
+  SystemParametersInfoW(SPI_GETMOUSEHOVERTIME, 0, &hover, 0);
+  SystemParametersInfoW(SPI_GETMESSAGEDURATION, 0, &seconds, 0);
+  SendMessageW(tip, TTM_SETDELAYTIME, TTDT_INITIAL, min(2ULL * hover, 32767));
+  SendMessageW(tip, TTM_SETDELAYTIME, TTDT_RESHOW, min(hover, 32767));
+  SendMessageW(tip, TTM_SETDELAYTIME, TTDT_AUTOPOP, min(1000ULL * seconds, 32767));
+}
+
+static POINT tooltip_origin(POINT pt, RECT work, int width, int height) {
+  int x = pt.x - width / 2, y = pt.y - S(20) - height;
+  if (y < work.top) y = pt.y + S(20);
+  return (POINT){maxi(work.left, min(x, work.right - width)),
+                 maxi(work.top, min(y, work.bottom - height))};
+}
+
+static void place_tooltip(HWND h, WINDOWPOS *p) {
+  if (p->flags & (SWP_NOMOVE | SWP_HIDEWINDOW)) return;
+  POINT pt;
+  MONITORINFO mi = { .cbSize = sizeof mi };
+  if (!GetCursorPos(&pt) ||
+      !GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi)) return;
+  wchar_t text[128];
+  int n = GetWindowTextW(h, text, ARRAYSIZE(text));
+  if (!n) return;
+  SIZE size;
+  HDC dc = GetDC(h);
+  if (!dc) return;
+  HFONT old = SelectObject(dc, g_fUi);
+  BOOL ok = GetTextExtentPoint32W(dc, text, n, &size);
+  SelectObject(dc, old);
+  ReleaseDC(h, dc);
+  if (!ok) return;
+  p->cx = size.cx + S(20);
+  p->cy = size.cy + S(16);
+  p->flags &= ~SWP_NOSIZE;
+  POINT origin = tooltip_origin(pt, mi.rcWork, p->cx, p->cy);
+  p->x = origin.x;
+  p->y = origin.y;
+}
+
+/* A tooltip can be positioned twice: measurement, then the actual show. */
+static LRESULT CALLBACK tooltip_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
+                                     UINT_PTR id, DWORD_PTR data) {
+  (void)data;
+  if (msg == WM_NCDESTROY) RemoveWindowSubclass(h, tooltip_proc, id);
+  if (highContrast || !g_fUi) return DefSubclassProc(h, msg, wp, lp);
+  if (msg == WM_WINDOWPOSCHANGING) place_tooltip(h, (WINDOWPOS *)lp);
+  LRESULT result = DefSubclassProc(h, msg, wp, lp);
+  /* The visual style can replace the region after WM_SIZE. */
+  if (msg == WM_WINDOWPOSCHANGED && (((WINDOWPOS *)lp)->flags & SWP_SHOWWINDOW)) {
+    RECT r;
+    GetClientRect(h, &r);
+    HRGN shape = CreateRoundRectRgn(0, 0, r.right+1, r.bottom+1, S(8), S(8));
+    if (shape && !SetWindowRgn(h, shape, FALSE)) DeleteObject(shape);
+  }
+  return result;
+}
+
+/* Keep real localized button names for tooltips and accessibility, even
+   where the visible command is just a symbol. Windows owns hit testing,
+   capture, hover, focus, keyboard navigation and command dispatch. */
+static HWND create_toolbar(HWND parent, const int *ids, int count) {
+  HWND bar = CreateWindowExW(0, TOOLBARCLASSNAMEW, NULL,
+      WS_CHILD | WS_TABSTOP | TBSTYLE_FLAT | TBSTYLE_TOOLTIPS |
+      CCS_NOPARENTALIGN | CCS_NORESIZE | CCS_NODIVIDER,
+      0, 0, 0, 0, parent, NULL, g_inst, NULL);
+  if (!bar) return NULL;
+  SendMessageW(bar, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
+  SendMessageW(bar, TB_SETMAXTEXTROWS, 0, 0);
+  SendMessageW(bar, TB_SETEXTENDEDSTYLE, 0, TBSTYLE_EX_DOUBLEBUFFER | TBSTYLE_EX_MIXEDBUTTONS);
+  for (int k = 0; k < count; k++) {
+    if (!ids && k && TOOLS[k].group != TOOLS[k-1].group) {
+      TBBUTTON sep = { .iBitmap = S(8), .fsStyle = BTNS_SEP };
+      SendMessageW(bar, TB_ADDBUTTONSW, 1, (LPARAM)&sep);
+    }
+    int id = ids ? ids[k] : TOOLS[k].id;
+    TBBUTTON item = { .iBitmap = I_IMAGENONE, .idCommand = id, .fsState = TBSTATE_ENABLED,
+                      .fsStyle = BTNS_BUTTON, .iString = (INT_PTR)command_label(id) };
+    if (!SendMessageW(bar, TB_ADDBUTTONSW, 1, (LPARAM)&item)) {
+      DestroyWindow(bar);
+      return NULL;
+    }
+  }
+  HWND tip = (HWND)SendMessageW(bar, TB_GETTOOLTIPS, 0, 0);
+  if (tip) SetWindowSubclass(tip, tooltip_proc, 1, 0);
+  return bar;
+}
+
+static void replace_font(HFONT *slot, HFONT font) {
+  if (*slot) DeleteObject(*slot);
+  *slot = font;
+}
+
+static void ui_metrics(void) {
+  NONCLIENTMETRICSW metrics = { .cbSize = sizeof metrics };
+  if (!SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof metrics, &metrics, 0, g_dpi))
+    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof metrics, &metrics, 0);
+  LOGFONTW face = metrics.lfMessageFont;
+  HFONT ui = CreateFontIndirectW(&face);
+  HFONT small = CreateFontIndirectW(&metrics.lfStatusFont);
+  HWND bars[] = {g_mainBar, g_sideBar, g_formatBar};
+  int glyph = GetSystemMetricsForDpi(SM_CYSMICON, g_dpi);
+  buttonHeight = maxi(glyph + S(13), abs(face.lfHeight) + S(14));
+  barHeight = buttonHeight + S(11);
+  formatHeight = buttonHeight + S(13);
+  for (int i = 0; i < 3; i++) {
+    SendMessageW(bars[i], WM_SETFONT, (WPARAM)ui, FALSE);
+    SendMessageW(bars[i], TB_SETPADDING, 0, MAKELPARAM(S(6), buttonHeight - glyph));
+    SendMessageW(bars[i], TB_SETBITMAPSIZE, 0, MAKELPARAM(glyph, glyph));
+    SendMessageW(bars[i], TB_SETBUTTONSIZE, 0, MAKELPARAM(buttonHeight, buttonHeight));
+  }
+  /* Separators use physical pixels. Account for their actual widths,
+     including after a move from a larger display scale to a smaller one. */
+  separatorSpace = 0;
+  for (int i = 1; i < NTOOLS; i++) {
+    if (TOOLS[i].group == TOOLS[i-1].group) continue;
+    int index = i + TOOLS[i].group - 1;
+    TBBUTTONINFOW sep = { .cbSize = sizeof sep, .dwMask = TBIF_BYINDEX | TBIF_SIZE, .cx = (WORD)S(8) };
+    SendMessageW(g_formatBar, TB_SETBUTTONINFOW, index, (LPARAM)&sep);
+    RECT r = {0};
+    SendMessageW(g_formatBar, TB_GETITEMRECT, index, (LPARAM)&r);
+    separatorSpace += r.right - r.left;
+  }
+  SendMessageW(g_status, WM_SETFONT, (WPARAM)small, FALSE);
+  SendMessageW(g_status, SB_SETMINHEIGHT, maxi(S(21), abs(metrics.lfStatusFont.lfHeight) + S(8)), 0);
+  replace_font(&g_fUi, ui);
+  replace_font(&g_fSmall, small);
+  face.lfWeight = FW_BOLD;
+  replace_font(&g_fBold, CreateFontIndirectW(&face));
+  const wchar_t *symbols = font_exists(L"Segoe Fluent Icons") ? L"Segoe Fluent Icons" :
+                           font_exists(L"Segoe MDL2 Assets") ? L"Segoe MDL2 Assets" : NULL;
+  replace_font(&g_tf[TF_ICON], symbols ? mkfont(115, FW_NORMAL, symbols) : NULL);
+  /* These are formatting samples rather than interface captions. */
+  replace_font(&g_tf[TF_BOLD], mkfont(110, FW_BOLD, face.lfFaceName));
+  replace_font(&g_tf[TF_ITAL], mkfontx(115, FW_SEMIBOLD, 1, 0, L"Georgia"));
+  replace_font(&g_tf[TF_STRIKE], mkfontx(110, FW_SEMIBOLD, 0, 1, face.lfFaceName));
+  replace_font(&g_tf[TF_MONO], mkfont(95, FW_BOLD, L"Consolas"));
+  replace_font(&g_tf[TF_SYM], mkfont(120, FW_NORMAL, L"Segoe UI Symbol"));
+}
+
+static void draw_tool(HDC dc, RECT r, int id) {
+  const Tool *t = &TOOLS[id - ID_F_BOLD];
+
   if (t->id == ID_F_MARK) {
     RECT m = r;
     InflateRect(&m, -S(7), -S(7));
@@ -2476,9 +2646,9 @@ static void draw_tool(const DRAWITEMSTRUCT *d) {
     if (t->id == ID_F_STRIKE) lab = L"абв";
     if (t->id == ID_F_MARK) lab = L"аб";
   }
-  if (t->font == TF_ICON) {
-    if (g_fIcon) f = g_fIcon;
-    else { f = g_tf[TF_SYM]; lab = t->alt; }
+  if (t->font == TF_ICON && !f) {
+    f = g_tf[TF_SYM];
+    lab = t->alt;
   }
   SelectObject(dc, f);
   SetBkMode(dc, TRANSPARENT);
@@ -2494,26 +2664,6 @@ static void draw_tool(const DRAWITEMSTRUCT *d) {
     return;
   }
   DrawTextW(dc, lab, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-}
-
-/* control text (lines separated by \r; indices = RichEdit positions) */
-static wchar_t *re_text(int *len) {
-  GETTEXTLENGTHEX gl = { GTL_NUMCHARS | GTL_PRECISE, 1200 };
-  LRESULT n = SendMessageW(g_re, EM_GETTEXTLENGTHEX, (WPARAM)&gl, 0);
-  if (n < 0) n = 0;
-  wchar_t *b = (wchar_t *)malloc(((size_t)n + 2) * sizeof(wchar_t));
-  if (!b) oom();
-  GETTEXTEX gt;
-  memset(&gt, 0, sizeof gt);
-  gt.cb = (DWORD)(((size_t)n + 1) * sizeof(wchar_t));
-  gt.flags = GT_DEFAULT;
-  gt.codepage = 1200;
-  LRESULT got = SendMessageW(g_re, EM_GETTEXTEX, (WPARAM)&gt, (LPARAM)b);
-  if (got < 0) got = 0;
-  b[got] = 0;
-  for (LRESULT i = 0; i < got; i++) if (b[i] == '\v') b[i] = '\r';
-  *len = (int)got;
-  return b;
 }
 
 static int line_start(const wchar_t *t, int p) { while (p > 0 && t[p - 1] != '\r') p--; return p; }
@@ -3104,85 +3254,167 @@ static void apply_tool(int id) {
   }
 }
 
-static void draw_button(const DRAWITEMSTRUCT *d) {
-  HDC dc = d->hDC;
-  RECT r = d->rcItem;
-  COLORREF bg, fg, border;
-  const wchar_t *icon, *label = button_label(d->CtlID), *hint = NULL;
-  HFONT lf = g_fUi;
-  int hot = d->hwndItem == g_hot;
-  if (d->CtlID == ID_ABOUT) {
-    icon = g_fIcon ? L"\uE946" : L"\u24D8";
-  } else if (d->CtlID == ID_THEME) {
-    icon = L"\uE790";
-  } else if (d->CtlID == ID_TOGGLE) {
-    icon = g_edit ? L"\uE890" : L"\uE70F";
-  } else if (d->CtlID == ID_OPEN) {
-    icon = L"\uE8E5"; hint = L"Ctrl+O";
-  } else {
-    icon = L"\uE74E"; hint = L"Ctrl+S";
+/* Measure with the same fonts and padding used to draw each caption. */
+static int action_width(HDC dc, int id, const RECT *button) {
+  HFONT iconFont = g_tf[TF_ICON];
+  if (id == ID_ABOUT) {
+    if (button) {
+      SelectObject(dc, iconFont ? iconFont : g_tf[TF_SYM]);
+      RECT r = *button;
+      DrawTextW(dc, iconFont ? L"\uE946" : L"\u24D8", 1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    return buttonHeight;
   }
-  bg = (d->itemState & ODS_SELECTED) ? colors.pressed : hot ? colors.hover : colors.bar;
-  border = bg;
-  fg = colors.label;
-  HBRUSH bb = CreateSolidBrush(BAR_BG);
-  FillRect(dc, &r, bb);
-  DeleteObject(bb);
-  HBRUSH br = CreateSolidBrush(bg);
-  HPEN pen = CreatePen(PS_SOLID, 1, border);
-  HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
-  RoundRect(dc, r.left, r.top, r.right, r.bottom, S(10), S(10));
-  SelectObject(dc, ob); SelectObject(dc, op);
-  DeleteObject(br); DeleteObject(pen);
-  SetBkMode(dc, TRANSPARENT);
-  SetTextColor(dc, fg);
-  if (d->CtlID == ID_ABOUT) {
-    HGDIOBJ old = SelectObject(dc, g_fIcon ? g_fIcon : g_tf[TF_SYM]);
-    DrawTextW(dc, icon, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(dc, old);
-    return;
+  const wchar_t *icon = id == ID_TOGGLE ? (g_edit ? L"\uE890" : L"\uE70F") :
+                        id == ID_OPEN ? L"\uE8E5" : id == ID_SAVE ? L"\uE74E" : L"\uE790";
+  const wchar_t *hint = id == ID_OPEN ? L"Ctrl+O" : id == ID_SAVE ? L"Ctrl+S" : NULL;
+  const wchar_t *parts[] = {showGlyphs ? icon : NULL, button_label(id), showHints ? hint : NULL};
+  HFONT fonts[] = {iconFont, g_fUi, g_fSmall};
+  int x = S(10);
+  /* Reserve the longer action's width so Open and Save don't move on toggle. */
+  int extra = 0;
+  if (id == ID_TOGGLE) {
+    SIZE edit = {0}, view = {0};
+    const wchar_t *a = toggle_action(0), *b = toggle_action(1);
+    SelectObject(dc, g_fUi);
+    GetTextExtentPoint32W(dc, a, (int)wcslen(a), &edit);
+    GetTextExtentPoint32W(dc, b, (int)wcslen(b), &view);
+    extra = maxi(edit.cx, view.cx) - (g_edit ? view.cx : edit.cx);
   }
-  SIZE si = { 0, 0 }, sl, sh = { 0, 0 };
-  int gap = 0, hgap = 0, ll = (int)wcslen(label), hl = hint ? (int)wcslen(hint) : 0;
-  if (g_fIcon) { SelectObject(dc, g_fIcon); GetTextExtentPoint32W(dc, icon, 1, &si); gap = S(9); }
-  SelectObject(dc, lf);
-  GetTextExtentPoint32W(dc, label, ll, &sl);
-  if (hl) { SelectObject(dc, g_fSmall); GetTextExtentPoint32W(dc, hint, hl, &sh); hgap = S(8); }
-  int x = (r.left + r.right - (si.cx + gap + sl.cx + hgap + sh.cx)) / 2, cy = (r.top + r.bottom) / 2;
-  if (g_fIcon) { SelectObject(dc, g_fIcon); TextOutW(dc, x, cy - si.cy / 2, icon, 1); }
-  x += si.cx + gap;
-  SelectObject(dc, lf);
-  TextOutW(dc, x, cy - sl.cy / 2, label, ll);
-  if (hl) {   /* shortcut in a lighter shade next to the label */
-    x += sl.cx + hgap;
-    SetTextColor(dc, colors.subtle);
-    SelectObject(dc, g_fSmall);
-    TextOutW(dc, x, cy - sh.cy / 2, hint, hl);
+  for (int i = 0; i < 3; i++) {
+    if (!parts[i]) continue;
+    SIZE s = {0};
+    int len = (int)wcslen(parts[i]);
+    SelectObject(dc, fonts[i]);
+    GetTextExtentPoint32W(dc, parts[i], len, &s);
+    if (button) {
+      if (i == 2) SetTextColor(dc, colors.subtle);
+      TextOutW(dc, button->left + x + extra/2, (button->top + button->bottom - s.cy) / 2, parts[i], len);
+    }
+    x += s.cx;
+    if (i == 0 || (i == 1 && parts[2])) x += S(8);
   }
+  return x + S(10) + extra;
 }
 
-static RECT status_rect(HWND h){
-  RECT rc; GetClientRect(h,&rc);
-  rc.top=rc.bottom-S(STATUS_H);
-  return rc;
+static void fill_color(HDC dc, const RECT *r, COLORREF color) {
+  COLORREF prev = SetDCBrushColor(dc, color);
+  FillRect(dc, r, (HBRUSH)GetStockObject(DC_BRUSH));
+  SetDCBrushColor(dc, prev);
 }
-static void refresh_status(void){
-  RECT rc=status_rect(g_wnd);
-  InvalidateRect(g_wnd,&rc,FALSE);
+
+static LRESULT tooltip_draw(NMTTCUSTOMDRAW *tip) {
+  NMCUSTOMDRAW *d = &tip->nmcd;
+  if (highContrast || !g_fUi || d->dwDrawStage != CDDS_PREPAINT ||
+      (tip->uDrawFlags & DT_CALCRECT)) return CDRF_DODEFAULT;
+  wchar_t text[128];
+  int n = GetWindowTextW(d->hdr.hwndFrom, text, ARRAYSIZE(text));
+  if (!n) return CDRF_DODEFAULT;
+  RECT r;
+  GetClientRect(d->hdr.hwndFrom, &r);
+  HDC dc = d->hdc;
+  int saved = SaveDC(dc);
+  fill_color(dc, &r, darkControls ? RGB(43,43,43) : RGB(249,249,249));
+  SelectObject(dc, g_fUi);
+  SetBkMode(dc, TRANSPARENT);
+  SetTextColor(dc, darkControls ? colors.label : RGB(26,26,26));
+  DrawTextW(dc, text, n, &r, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+  RestoreDC(dc, saved);
+  return CDRF_SKIPDEFAULT;
 }
-static void paint_status(HWND h,HDC dc){
-  RECT rc=status_rect(h);
-  HBRUSH b=CreateSolidBrush(BAR_BG);
-  FillRect(dc,&rc,b); DeleteObject(b);
-  b=CreateSolidBrush(colors.divider);
-  RECT line=rc; line.bottom=line.top+1; FillRect(dc,&line,b);
-  HGDIOBJ prev=SelectObject(dc,g_fSmall);
-  SetBkMode(dc,TRANSPARENT);
-  SetTextColor(dc,colors.subtle);
+
+static LRESULT toolbar_draw(NMCUSTOMDRAW *d) {
+  if (d->dwDrawStage == CDDS_PREPAINT) {
+    if (!highContrast) {
+      RECT r;
+      GetClientRect(d->hdr.hwndFrom, &r);
+      fill_color(d->hdc, &r, colors.bar);
+    }
+    return CDRF_NOTIFYITEMDRAW;
+  }
+  /* Leave hot/pressed state rendering to Windows in contrast themes. */
+  if (d->dwDrawStage == CDDS_ITEMPREPAINT && highContrast) return CDRF_NOTIFYPOSTPAINT;
+  if (d->dwDrawStage != (highContrast ? CDDS_ITEMPOSTPAINT : CDDS_ITEMPREPAINT))
+    return CDRF_DODEFAULT;
+  int id = (int)d->dwItemSpec;
+  if (!id) return CDRF_DODEFAULT;
+  int saved = SaveDC(d->hdc);
+  RECT r = d->rc;
+  IntersectClipRect(d->hdc, r.left, r.top, r.right, r.bottom);
+  if (!highContrast && (d->uItemState & (CDIS_HOT | CDIS_SELECTED))) {
+    SetDCBrushColor(d->hdc, d->uItemState & CDIS_SELECTED ? colors.pressed : colors.hover);
+    SelectObject(d->hdc, GetStockObject(DC_BRUSH));
+    SelectObject(d->hdc, GetStockObject(NULL_PEN));
+    RoundRect(d->hdc, r.left, r.top, r.right, r.bottom, S(8), S(8));
+  }
+  SetBkMode(d->hdc, TRANSPARENT);
+  SetTextColor(d->hdc, colors.label);
+  if (id >= ID_F_BOLD && id < ID_F_LAST) draw_tool(d->hdc, r, id);
+  else action_width(d->hdc, id, &r);
+  if (GetFocus() == d->hdr.hwndFrom &&
+      SendMessageW(d->hdr.hwndFrom, TB_GETHOTITEM, 0, 0) ==
+      SendMessageW(d->hdr.hwndFrom, TB_COMMANDTOINDEX, id, 0))
+    DrawFocusRect(d->hdc, &r);
+  RestoreDC(d->hdc, saved);
+  return highContrast ? CDRF_DODEFAULT : CDRF_SKIPDEFAULT;
+}
+
+/* Coalesce RichEdit notifications. Don't fetch the document for every
+   selection change, or while the editor is streaming in new content. */
+#define UPDATE_STATUS (WM_APP + 2)
+static BOOL statusPending;
+static wchar_t statusText[4][96];
+
+static void draw_status_text(HDC dc, RECT r, const wchar_t *text) {
+  HFONT old = SelectObject(dc, g_fSmall);
+  SetBkMode(dc, TRANSPARENT);
+  SetTextColor(dc, colors.subtle);
+  r.left += S(6);
+  DrawTextW(dc, text, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+  SelectObject(dc, old);
+}
+
+/* Without SetWindowTheme the status control can paint a light frame outside
+   each owner-drawn pane. Keep the native pane layout and paint one surface. */
+static LRESULT CALLBACK status_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
+                                    UINT_PTR id, DWORD_PTR data) {
+  (void)data;
+  if (msg == WM_NCDESTROY) RemoveWindowSubclass(h, status_proc, id);
+  if (!darkControls || (msg != WM_PAINT && msg != WM_PRINTCLIENT))
+    return DefSubclassProc(h, msg, wp, lp);
+  PAINTSTRUCT ps;
+  HDC dc = wp ? (HDC)wp : BeginPaint(h, &ps);
+  int saved = SaveDC(dc);
+  RECT r;
+  GetClientRect(h, &r);
+  fill_color(dc, &r, colors.bar);
+  int ends[ARRAYSIZE(statusText)];
+  int count = (int)SendMessageW(h, SB_GETPARTS, ARRAYSIZE(ends), (LPARAM)ends);
+  for (int i = 0; i < count && i < (int)ARRAYSIZE(ends); i++) {
+    RECT pane = r;
+    if (i) pane.left = ends[i-1] + S(2);
+    if (ends[i] >= 0) pane.right = ends[i];
+    pane.top += S(2);
+    pane.left += S(1);
+    draw_status_text(dc, pane, statusText[i]);
+  }
+  RestoreDC(dc, saved);
+  if (!wp) EndPaint(h, &ps);
+  return 0;
+}
+
+static void refresh_status(void) {
+  if (!statusPending && g_status) statusPending = PostMessageW(g_wnd, UPDATE_STATUS, 0, 0);
+}
+
+static void update_status(void) {
+  statusPending = FALSE;
+  if (!g_re || g_loading) return;
+
   CHARRANGE sel={0};
   SendMessageW(g_re,EM_EXGETSEL,0,(LPARAM)&sel);
   int row=(int)SendMessageW(g_re,EM_EXLINEFROMCHAR,0,sel.cpMax);
-  if(countStale && !g_loading){
+  if (countStale) {
     wchar_t *raw=g_edit?editor_text():NULL;
     const wchar_t *t=raw?raw:g_src;
     charCount=0;
@@ -3200,104 +3432,158 @@ static void paint_status(HWND h,HDC dc){
   swprintf(z,32,L"%d%%",n&&d?MulDiv(n,100,d):100);
   static const wchar_t *enc[]={L"UTF-8",L"UTF-8 BOM",L"UTF-16 LE",L"ANSI"};
   const wchar_t *items[]={a,z,g_crlf?L"Windows (CRLF)":L"Unix (LF)",enc[g_enc]};
-  int x[]={0,rc.right-S(315),rc.right-S(240),rc.right-S(105),rc.right};
-  for(int i=0;i<4;i++){
-    RECT cell={x[i]+S(12),rc.top,x[i+1]-S(4),rc.bottom};
-    if(i){RECT sep={x[i],rc.top+S(4),x[i]+1,rc.bottom-S(4)};FillRect(dc,&sep,b);}
-    DrawTextW(dc,items[i],-1,&cell,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+  for (int i = 0; i < 4; i++) {
+    if (!wcscmp(statusText[i], items[i])) continue;
+    wcscpy(statusText[i], items[i]);
+    if (darkControls)
+      SendMessageW(g_status, SB_SETTEXTW, i | SBT_OWNERDRAW | SBT_NOBORDERS, (LPARAM)statusText[i]);
+    else
+      SendMessageW(g_status, SB_SETTEXTW, i, (LPARAM)statusText[i]);
   }
-  SelectObject(dc,prev); DeleteObject(b);
 }
+
+static void theme_controls(void) {
+  HWND bars[] = {g_mainBar, g_sideBar, g_formatBar};
+  for (int i = 0; i < 3; i++) {
+    window_theme(bars[i], darkControls ? L"DarkMode_Explorer" : NULL);
+    HWND tip = (HWND)SendMessageW(bars[i], TB_GETTOOLTIPS, 0, 0);
+    if (tip) {
+      SendMessageW(tip, TTM_POP, 0, 0);
+      window_theme(tip, darkControls ? L"DarkMode_Explorer" : NULL);
+      if (highContrast) SetWindowRgn(tip, NULL, FALSE);
+      tooltip_delays(tip);
+    }
+  }
+  window_theme(g_status, darkControls ? L"" : NULL);
+  SendMessageW(g_status, SB_SETBKCOLOR, 0, darkControls ? colors.bar : CLR_DEFAULT);
+  memset(statusText, 0, sizeof statusText);
+  refresh_status();
+}
+
 static void paint_bar(HWND h) {
   PAINTSTRUCT ps;
   HDC dc = BeginPaint(h, &ps);
   RECT rc;
   GetClientRect(h, &rc);
-  rc.bottom = S(BAR_H) + (g_edit ? S(TB_H) : 0);
-  HBRUSH b = CreateSolidBrush(BAR_BG);
-  FillRect(dc, &rc, b);
-  DeleteObject(b);
-  b = CreateSolidBrush(colors.divider);
-  RECT ln = rc;
-  ln.top = rc.bottom - 1;
-  FillRect(dc, &ln, b);
-  if (g_edit) {                               /* separators between tool groups */
-    for (int k = 0; k < g_nsep; k++) {
-      RECT sp = { g_sepx[k], S(BAR_H) + S(10), g_sepx[k] + 1, S(BAR_H) + S(TB_H) - S(10) };
-      FillRect(dc, &sp, b);
-    }
-  }
-  DeleteObject(b);
-  paint_status(h,dc);
+  rc.bottom = barHeight + (g_edit ? formatHeight : 0);
+  fill_color(dc, &rc, colors.bar);
+  rc.top = rc.bottom - 1;
+  fill_color(dc, &rc, colors.divider);
   EndPaint(h, &ps);
 }
 
-static void layout(void) {
-  RECT rc;
-  GetClientRect(g_wnd, &rc);
-  int bh = S(BAR_H), bt = S(BTN_H), y = (bh - bt) / 2, x = S(10);
-  int toggleW = S(ui_ru ? 140 : 95), openW = S(ui_ru ? 140 : 127), saveW = S(ui_ru ? 153 : 127);
-  MoveWindow(g_btnToggle, x, y, toggleW, bt, TRUE); x += toggleW + S(12);
-  MoveWindow(g_btnOpen, x, y, openW, bt, TRUE); x += openW + S(8);
-  MoveWindow(g_btnSave, x, y, saveW, bt, TRUE);
-  int aboutX = rc.right - S(10) - bt;
-  int themeX = maxi(x + saveW + S(2), aboutX - S(100));
-  MoveWindow(themeBtn, themeX, y, maxi(0, aboutX - S(2) - themeX), bt, TRUE);
-  MoveWindow(aboutBtn, aboutX, y, bt, bt, TRUE);
-  int top = bh;
-  if (g_edit) {                               /* second row: formatting bar */
-    int ty = bh + (S(TB_H) - S(TOOL_H)) / 2, grp = 0;
-    x = S(10);
-    g_nsep = 0;
-    for (int k = 0; k < NTOOLS; k++) {
-      if (TOOLS[k].group != grp) {
-        grp = TOOLS[k].group;
-        if (g_nsep < 8) g_sepx[g_nsep++] = x + S(5);
-        x += S(12);
-      }
-      MoveWindow(g_tools[k], x, ty, S(TOOL_W), S(TOOL_H), TRUE);
-      x += S(TOOL_W) + S(4);
+static void set_button_width(HWND bar, int id, int width) {
+  TBBUTTONINFOW info = { .cbSize = sizeof info, .dwMask = TBIF_SIZE, .cx = (WORD)width };
+  SendMessageW(bar, TB_SETBUTTONINFOW, id, (LPARAM)&info);
+}
+
+static void layout_actions(int width) {
+  HDC dc = GetDC(g_wnd);
+  int saved = SaveDC(dc);
+  int mainWidths[ARRAYSIZE(mainActions)], sideWidths[ARRAYSIZE(sideActions)];
+  int left, right, pad = S(8);
+  showHints = TRUE;
+  showGlyphs = g_tf[TF_ICON] != NULL;
+  do {
+    left = right = 0;
+    for (size_t i = 0; i < ARRAYSIZE(mainActions); i++) {
+      mainWidths[i] = action_width(dc, mainActions[i], NULL);
+      left += mainWidths[i];
     }
-    top += S(TB_H);
+    for (size_t i = 0; i < ARRAYSIZE(sideActions); i++) {
+      sideWidths[i] = action_width(dc, sideActions[i], NULL);
+      right += sideWidths[i];
+    }
+    if (left + right <= width - 2 * pad) break;
+    if (showHints) showHints = FALSE;
+    else if (showGlyphs) showGlyphs = FALSE;
+    else break;
+  } while (1);
+  for (size_t i = 0; i < ARRAYSIZE(mainActions); i++)
+    set_button_width(g_mainBar, mainActions[i], mainWidths[i]);
+  for (size_t i = 0; i < ARRAYSIZE(sideActions); i++)
+    set_button_width(g_sideBar, sideActions[i], sideWidths[i]);
+  RestoreDC(dc, saved);
+  ReleaseDC(g_wnd, dc);
+  int y = (barHeight - buttonHeight) / 2;
+  MoveWindow(g_mainBar, pad, y, left, buttonHeight, TRUE);
+  MoveWindow(g_sideBar, width - pad - right, y, right, buttonHeight, TRUE);
+  if (g_edit) {
+    int available = maxi(0, width - 2 * pad);
+    int cell = maxi(1, min(S(40), (available - separatorSpace) / NTOOLS));
+    for (int k = 0; k < NTOOLS; k++)
+      set_button_width(g_formatBar, TOOLS[k].id, cell);
+    MoveWindow(g_formatBar, pad, barHeight + (formatHeight - buttonHeight) / 2,
+               available, buttonHeight, TRUE);
   }
-  int hh = rc.bottom - top - S(STATUS_H);
-  MoveWindow(g_re, 0, top, rc.right, hh > 0 ? hh : 0, TRUE);
+}
+
+static void layout(void) {
+  if (!g_re || IsIconic(g_wnd)) return;
+  RECT rc, status;
+  GetClientRect(g_wnd, &rc);
+  layout_actions(rc.right);
+  SendMessageW(g_status, WM_SIZE, 0, 0);
+  GetWindowRect(g_status, &status);
+  int parts[] = {rc.right - S(315), rc.right - S(240), rc.right - S(105), -1};
+  SendMessageW(g_status, SB_SETPARTS, ARRAYSIZE(parts), (LPARAM)parts);
+  int top = barHeight + (g_edit ? formatHeight : 0);
+  int hh = rc.bottom - top - (status.bottom - status.top);
+  MoveWindow(g_re, 0, top, rc.right, maxi(0, hh), TRUE);
   set_rect();
   refresh_status();
 }
 
 static void maybe_rerender(void) {
-  if (!g_edit && g_widthdep && abs(re_width() - g_renderW) > 2) render_view(1);
+  if (g_src && !g_edit && abs(re_width() - g_renderW) > 2) render_view(1);
 }
 
-#ifdef MDR_TEST
-static void run_test(void) {
-  tlog(L"links=%d heads=%d refs=%d foots=%d len=%d", g_links.n, g_heads.n, g_refs.n, g_foots.n, GetWindowTextLengthW(g_re));
-  for (int k = 0; k < g_heads.n; k++) tlog(L"head[%d] '%ls' -> #%ls", k, g_heads.v[k].a, g_heads.v[k].b);
-  for (int k = 0; k < g_links.n && k < 40; k++) {
-    FINDTEXTEXW ft;
-    ft.chrg.cpMin = 0; ft.chrg.cpMax = -1; ft.lpstrText = g_links.v[k].a;
-    LRESULT cp = SendMessageW(g_re, EM_FINDTEXTEXW, FR_DOWN | FR_MATCHCASE, (LPARAM)&ft);
-    tlog(L"link[%d] text='%ls' url='%ls' cp=%d", k, g_links.v[k].a, g_links.v[k].b, (int)cp);
-    if (cp < 0) continue;
-    LONG mid = (ft.chrgText.cpMin + ft.chrgText.cpMax) / 2;
-    CHARRANGE cr = { mid, mid };
-    SendMessageW(g_re, EM_EXSETSEL, 0, (LPARAM)&cr);
-    SendMessageW(g_re, EM_SCROLLCARET, 0, 0);
-    POINTL pt;
-    SendMessageW(g_re, EM_POSFROMCHAR, (WPARAM)&pt, mid);
-    LPARAM xy = MAKELPARAM(pt.x + 2, pt.y + 4);
-    SendMessageW(g_re, WM_MOUSEMOVE, 0, xy);
-    SendMessageW(g_re, WM_LBUTTONDOWN, MK_LBUTTON, xy);
-    SendMessageW(g_re, WM_LBUTTONUP, 0, xy);
+/* Only the surface is a fallback. RichEdit still owns the scrollbar,
+   including its thumb geometry, hit testing, capture and scrolling. */
+static void paint_scroll_fallback(HWND h, HDC target) {
+  SCROLLBARINFO sb = { .cbSize = sizeof sb };
+  RECT window;
+  if ((!target && !IsWindowVisible(h)) || !GetScrollBarInfo(h, OBJID_VSCROLL, &sb) ||
+      (sb.rgstate[0] & STATE_SYSTEM_INVISIBLE) || IsRectEmpty(&sb.rcScrollBar) ||
+      !GetWindowRect(h, &window)) return;
+  POINT pt;
+  BOOL hot = !target && GetCursorPos(&pt) && PtInRect(&sb.rcScrollBar, pt);
+  RECT r = sb.rcScrollBar;
+  OffsetRect(&r, -window.left, -window.top);
+  HDC dc = target ? target : GetWindowDC(h);
+  if (!dc) return;
+  fill_color(dc, &r, RGB(23,23,23));
+  if (sb.xyThumbBottom > sb.xyThumbTop && !(sb.rgstate[0] & STATE_SYSTEM_UNAVAILABLE)) {
+    int width = min(r.right - r.left, S(hot ? 6 : 2));
+    int x = (r.left + r.right - width + 1) / 2;
+    RECT thumb = { x, r.top + sb.xyThumbTop, x + width, r.top + sb.xyThumbBottom };
+    fill_color(dc, &thumb, RGB(133,133,133));
+    InflateRect(&thumb, 0, -S(1));
+    fill_color(dc, &thumb, RGB(149,149,149));
   }
-  tlog(L"--- end");
+  if (!target) ReleaseDC(h, dc);
 }
-#endif
 
-/* in read mode the text caret stays hidden */
 static LRESULT CALLBACK re_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+  /* RichEdit handles Ctrl+V on keydown, not necessarily via WM_PASTE. */
+  BOOL ctrlV = m == WM_KEYDOWN && w == 'V' && (GetKeyState(VK_CONTROL) & 0x8000) &&
+               !(GetKeyState(VK_MENU) & 0x8000);
+  if (g_edit && (ctrlV || m == WM_PASTE)) {
+    if (IsClipboardFormatAvailable(CF_UNICODETEXT))
+      SendMessageW(h, EM_PASTESPECIAL, CF_UNICODETEXT, 0);
+    return 0;
+  }
   LRESULT r = CallWindowProcW(g_reProc, h, m, w, l);
+  if (darkControls && !ux.set) {
+    if (m == WM_NCMOUSEMOVE && w == HTVSCROLL) {
+      TRACKMOUSEEVENT track = { sizeof track, TME_NONCLIENT | TME_LEAVE, h, 0 };
+      TrackMouseEvent(&track);
+    }
+    if (m == WM_PRINT && (l & PRF_NONCLIENT)) paint_scroll_fallback(h, (HDC)w);
+    else if (m == WM_NCPAINT || m == WM_PAINT || m == WM_VSCROLL ||
+             m == WM_MOUSEWHEEL || m == WM_NCMOUSELEAVE || m == WM_NCMOUSEMOVE ||
+             m == WM_NCLBUTTONDOWN) paint_scroll_fallback(h, NULL);
+  }
   /* RichEdit shows the caret again at various moments; when switching back to edit
      mode the focus is recreated (toggle_mode), which resets the HideCaret count */
   if(m==WM_MOUSEWHEEL || m==EM_SETZOOM) refresh_status();
@@ -3311,12 +3597,21 @@ static BOOL is_dark(void) {
   return theme==2 || (!theme && light==0);
 }
 
+/* One change can generate several broadcasts. Never touch the editable
+   document or its undo stack just because the accent changed. */
+static void refresh_accent(COLORREF accent) {
+  if (highContrast || accent == colors.accent) return;
+  set_palette(accent, FALSE);
+  if (!g_edit && g_src) render_view(1);
+}
+
 static void apply_theme(HWND h){
   if(!g_re) return;
   dark=is_dark();
   read_palette();
-  DwmSetWindowAttribute(h,20,&dark,sizeof dark);
-  SetWindowTheme(g_re,dark?L"DarkMode_Explorer":L"Explorer",NULL);
+  theme_controls();
+  DwmSetWindowAttribute(h,20,&darkControls,sizeof darkControls);
+  window_theme(g_re, darkControls ? L"DarkMode_Explorer" : L"Explorer");
   SendMessageW(g_re,EM_SETBKGNDCOLOR,0,colors.page);
   if(g_edit){
     LRESULT modified=SendMessageW(g_re,EM_GETMODIFY,0,0);
@@ -3330,6 +3625,7 @@ static void apply_theme(HWND h){
     SendMessageW(g_re,EM_SETMODIFY,modified,0);
     g_loading=0;
   } else render_view(1);
+  layout();
   RedrawWindow(h,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_FRAME);
 }
 
@@ -3372,45 +3668,101 @@ static void show_license(HWND parent) {
   free(text);
 }
 
-static HRESULT CALLBACK about_event(HWND h, UINT message, WPARAM wp, LPARAM lp, LONG_PTR data) {
-  (void)wp; (void)data;
-  if (message == TDN_HYPERLINK_CLICKED && lp) {
-    const wchar_t *target = (const wchar_t *)lp;
+/* TaskDialog forces the system icon size. Give the logo a separate header
+   and let Windows pick the matching frame from the application icon. */
+static void layout_about(HWND h) {
+  RECT owner, win, client;
+  GetWindowRect(GetParent(h), &owner);
+  GetWindowRect(h, &win);
+  GetClientRect(h, &client);
+  MONITORINFO mi = { .cbSize = sizeof mi };
+  GetMonitorInfoW(MonitorFromWindow(GetParent(h), MONITOR_DEFAULTTONEAREST), &mi);
+  RECT work = mi.rcWork;
+  int width = win.right - win.left, height = win.bottom - win.top;
+  int side = S(96), gap = S(2);
+  int header = side + 2 * gap;
+  height += header;
+  int x = (owner.left + owner.right - width) / 2;
+  int y = (owner.top + owner.bottom - height) / 2;
+  SetWindowPos(h, NULL, maxi(work.left, min(x, work.right - width)),
+               maxi(work.top, min(y, work.bottom - height)), width, height, SWP_NOZORDER);
+  for (HWND child = GetWindow(h, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+    RECT r;
+    GetWindowRect(child, &r);
+    MapWindowPoints(NULL, h, (POINT *)&r, 2);
+    SetWindowPos(child, NULL, r.left, r.top + header, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+  }
+  HWND logo = CreateWindowW(L"STATIC", NULL, WS_CHILD | WS_VISIBLE | SS_ICON | SS_REALSIZEIMAGE,
+                            (client.right - side) / 2, gap, side, side, h,
+                            (HMENU)(INT_PTR)IDC_ABOUT_LOGO, g_inst, NULL);
+  HICON icon = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(IDI_MDREADER), IMAGE_ICON, side, side, 0);
+  if (logo) SendMessageW(logo, STM_SETICON, (WPARAM)icon, 0);
+  else if (icon) DestroyIcon(icon);
+
+  /* The Windows text document used for .md and .txt, not the application logo. */
+  HMODULE icons = LoadLibraryExW(L"imageres.dll", NULL, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (icons) {
+    HICON doc = NULL;
+    if (SUCCEEDED(LoadIconMetric(icons, MAKEINTRESOURCEW(102), LIM_LARGE, &doc)))
+      SendDlgItemMessageW(h, IDC_ABOUT_DOCUMENT, STM_SETICON, (WPARAM)doc, 0);
+    FreeLibrary(icons);
+  }
+}
+
+static const wchar_t *about_heading(void) {
+  return ui_text(APP_NAME L"\r\nVersion " MD_VERSION_STRING,
+                 APP_NAME L"\r\nВерсия " MD_VERSION_STRING);
+}
+
+/* Keep the standard Windows dialog appearance independent of the editor theme. */
+static INT_PTR CALLBACK about_proc(HWND h, UINT message, WPARAM wp, LPARAM lp) {
+  switch (message) {
+  case WM_INITDIALOG:
+    SetWindowTextW(h, button_label(ID_ABOUT));
+    SetDlgItemTextW(h, IDC_ABOUT_NAME, about_heading());
+    SetDlgItemTextW(h, IDC_ABOUT_DETAILS, (const wchar_t *)lp);
+    SetDlgItemTextW(h, IDC_ABOUT_LINKS, ui_text(
+      L"<a href=\"" REPOSITORY_URL L"\">GitHub repository</a>   ·   <a href=\"license\">MIT License</a>",
+      L"<a href=\"" REPOSITORY_URL L"\">Репозиторий на GitHub</a>   ·   <a href=\"license\">Лицензия MIT</a>"));
+    layout_about(h);
+    SetFocus(GetDlgItem(h, IDOK));
+    return FALSE;
+  case WM_NOTIFY: {
+    const NMLINK *link = (const NMLINK *)lp;
+    if (link->hdr.idFrom != IDC_ABOUT_LINKS ||
+        (link->hdr.code != NM_CLICK && link->hdr.code != NM_RETURN)) return FALSE;
+    const wchar_t *target = link->item.szUrl;
     if (!wcscmp(target, L"license")) show_license(h);
     else if (!wcscmp(target, REPOSITORY_URL) &&
              (INT_PTR)ShellExecuteW(h, L"open", REPOSITORY_URL, NULL, NULL, SW_SHOWNORMAL) <= 32)
       MessageBoxW(h, ui_text(L"Could not open the repository:\n" REPOSITORY_URL,
                              L"Не удалось открыть репозиторий:\n" REPOSITORY_URL), APP_NAME, MB_ICONERROR);
+    return TRUE;
   }
-  return S_OK;
+  case WM_COMMAND:
+    if (LOWORD(wp) != IDOK && LOWORD(wp) != IDCANCEL) return FALSE;
+    EndDialog(h, LOWORD(wp));
+    return TRUE;
+  case WM_DESTROY: {
+    HICON doc = (HICON)SendDlgItemMessageW(h, IDC_ABOUT_DOCUMENT, STM_SETICON, 0, 0);
+    HICON logo = (HICON)SendDlgItemMessageW(h, IDC_ABOUT_LOGO, STM_SETICON, 0, 0);
+    if (doc) DestroyIcon(doc);
+    if (logo) DestroyIcon(logo);
+    return FALSE;
+  }
+  }
+  return FALSE;
 }
 
 static void show_about(HWND h) {
-  const wchar_t *title = button_label(ID_ABOUT);
-  const wchar_t *heading = APP_NAME L"  " MD_VERSION_STRING;
   const wchar_t *details = ui_text(
     L"Notepad for Markdown\n\nDeveloped by akkawa with OpenAI Codex.",
     L"Блокнот для Markdown\n\nРазработчик: akkawa\nПри участии OpenAI Codex");
-  const wchar_t *links = ui_text(
-    L"<a href=\"" REPOSITORY_URL L"\">GitHub repository</a>   ·   <a href=\"license\">MIT License</a>",
-    L"<a href=\"" REPOSITORY_URL L"\">Репозиторий на GitHub</a>   ·   <a href=\"license\">Лицензия MIT</a>");
-  wchar_t content[512];
-  swprintf(content, ARRAYSIZE(content), L"%ls\n\n%ls", details, links);
-  TASKDIALOGCONFIG dialog = {0};
-  dialog.cbSize = sizeof dialog;
-  dialog.hwndParent = h;
-  dialog.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION |
-                   TDF_USE_HICON_MAIN | TDF_ENABLE_HYPERLINKS;
-  dialog.hMainIcon = (HICON)GetClassLongPtrW(h, GCLP_HICON);
-  dialog.dwCommonButtons = TDCBF_OK_BUTTON;
-  dialog.pszWindowTitle = title;
-  dialog.pszMainInstruction = heading;
-  dialog.pszContent = content;
-  dialog.pfCallback = about_event;
-  if (FAILED(TaskDialogIndirect(&dialog, NULL, NULL, NULL))) {
+  if (DialogBoxParamW(g_inst, MAKEINTRESOURCEW(IDD_ABOUT), h, about_proc, (LPARAM)details) == -1) {
     wchar_t text[512];
-    swprintf(text, ARRAYSIZE(text), L"%ls\n\n%ls\n\n" REPOSITORY_URL L"\nMIT · © 2026 Luigi Ciccone", heading, details);
-    MessageBoxW(h, text, title, MB_OK | MB_ICONINFORMATION);
+    swprintf(text, ARRAYSIZE(text), L"%ls\n\n%ls\n\n" REPOSITORY_URL
+             L"\nMIT · © 2026 Luigi Ciccone", about_heading(), details);
+    MessageBoxW(h, text, button_label(ID_ABOUT), MB_OK | MB_ICONINFORMATION);
   }
 }
 
@@ -3420,7 +3772,9 @@ static void theme_menu(HWND h){
   AppendMenuW(menu, MF_STRING, 2, ui_text(L"&Light", L"С&ветлая"));
   AppendMenuW(menu, MF_STRING, 3, ui_text(L"&Dark", L"&Тёмная"));
   CheckMenuRadioItem(menu,1,3,theme+1,MF_BYCOMMAND);
-  RECT rc;GetWindowRect(themeBtn,&rc);
+  RECT rc;
+  SendMessageW(g_sideBar, TB_GETRECT, ID_THEME, (LPARAM)&rc);
+  MapWindowPoints(g_sideBar, NULL, (POINT *)&rc, 2);
   int id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTALIGN|TPM_NONOTIFY,rc.right,rc.bottom,0,h,NULL);
   DestroyMenu(menu);
   if(id>=1 && id<=3){
@@ -3446,37 +3800,19 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     read_palette();
     g_wnd = h;
     findMessage = RegisterWindowMessageW(FINDMSGSTRINGW);
-    g_fUi = mkfont(100, FW_NORMAL, L"Segoe UI");
-    g_fBold = mkfont(100, FW_BOLD, L"Segoe UI");
-    g_fSmall = mkfont(90, FW_NORMAL, L"Segoe UI");
-    if (font_exists(L"Segoe Fluent Icons")) g_fIcon = mkfont(115, FW_NORMAL, L"Segoe Fluent Icons");
-    else if (font_exists(L"Segoe MDL2 Assets")) g_fIcon = mkfont(115, FW_NORMAL, L"Segoe MDL2 Assets");
-    g_btnToggle = CreateWindowW(L"BUTTON", button_label(ID_TOGGLE), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, h, (HMENU)(INT_PTR)ID_TOGGLE, g_inst, NULL);
-    g_btnOpen = CreateWindowW(L"BUTTON", button_label(ID_OPEN), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, h, (HMENU)(INT_PTR)ID_OPEN, g_inst, NULL);
-    g_btnSave = CreateWindowW(L"BUTTON", button_label(ID_SAVE), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, h, (HMENU)(INT_PTR)ID_SAVE, g_inst, NULL);
-    g_tf[TF_BOLD] = mkfontx(110, FW_BOLD, 0, 0, L"Segoe UI");
-    g_tf[TF_ITAL] = mkfontx(115, FW_SEMIBOLD, 1, 0, L"Georgia");
-    g_tf[TF_STRIKE] = mkfontx(110, FW_SEMIBOLD, 0, 1, L"Segoe UI");
-    g_tf[TF_MONO] = mkfontx(95, FW_BOLD, 0, 0, L"Consolas");
-    g_tf[TF_SYM] = mkfontx(120, FW_NORMAL, 0, 0, L"Segoe UI Symbol");
-    g_tf[TF_ICON] = g_tf[TF_SYM];
-    HWND tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
-                               CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, h, NULL, g_inst, NULL);
-    for (int k = 0; k < NTOOLS; k++) {
-      const wchar_t *caption = ui_text(TOOLS[k].tip, TOOLS[k].tip_ru);
-      g_tools[k] = CreateWindowW(L"BUTTON", caption, WS_CHILD | BS_OWNERDRAW, 0, 0, 0, 0, h, (HMENU)(INT_PTR)TOOLS[k].id, g_inst, NULL);
-      add_tooltip(tip, g_tools[k], caption);
-      SetWindowSubclass(g_tools[k], btn_proc, 1, 0);
-    }
-    SetWindowSubclass(g_btnToggle, btn_proc, 1, 0);
-    SetWindowSubclass(g_btnOpen, btn_proc, 1, 0);
-    SetWindowSubclass(g_btnSave, btn_proc, 1, 0);
-    themeBtn=CreateWindowW(L"BUTTON",button_label(ID_THEME),WS_CHILD|WS_VISIBLE|BS_OWNERDRAW,0,0,0,0,h,(HMENU)(INT_PTR)ID_THEME,g_inst,NULL);
-    SetWindowSubclass(themeBtn,btn_proc,1,0);
-    aboutBtn = CreateWindowW(L"BUTTON", button_label(ID_ABOUT), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                             0, 0, 0, 0, h, (HMENU)(INT_PTR)ID_ABOUT, g_inst, NULL);
-    add_tooltip(tip, aboutBtn, button_label(ID_ABOUT));
-    SetWindowSubclass(aboutBtn, btn_proc, 1, 0);
+    g_dpi = GetDpiForWindow(h);
+    g_mainBar = create_toolbar(h, mainActions, ARRAYSIZE(mainActions));
+    g_sideBar = create_toolbar(h, sideActions, ARRAYSIZE(sideActions));
+    g_formatBar = create_toolbar(h, NULL, NTOOLS);
+    g_status = CreateWindowExW(0, STATUSCLASSNAMEW, NULL, WS_CHILD | WS_VISIBLE | CCS_BOTTOM,
+                               0, 0, 0, 0, h, NULL, g_inst, NULL);
+    if (!g_mainBar || !g_sideBar || !g_formatBar || !g_status) return -1;
+    if (!ux.set) SetWindowSubclass(g_status, status_proc, 1, 0);
+    ui_metrics();
+    theme_controls();
+    ShowWindow(g_mainBar, SW_SHOWNA);
+    ShowWindow(g_sideBar, SW_SHOWNA);
+
     g_re = CreateWindowExW(0, MSFTEDIT_CLASS, L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL | ES_DISABLENOSCROLL,
                            0, 0, 0, 0, h, (HMENU)(INT_PTR)ID_EDIT, g_inst, NULL);
     if (!g_re) { MessageBoxW(h, ui_text(L"Could not create the RichEdit control.", L"Не удалось создать поле редактирования RichEdit."), APP_NAME, MB_ICONERROR); return -1; }
@@ -3495,6 +3831,24 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (!g_inSizeMove && (wp == SIZE_MAXIMIZED || (wp == SIZE_RESTORED && g_wasMax))) maybe_rerender();
     if (wp != SIZE_MINIMIZED) g_wasMax = wp == SIZE_MAXIMIZED;
     return 0;
+  case WM_DPICHANGED: {
+    const RECT *bounds = (const RECT *)lp;
+    int oldDpi = g_dpi;
+    ReadingPlace place = g_src ? reading_place() : (ReadingPlace){0};
+    g_dpi = HIWORD(wp);
+    if (g_re) ui_metrics();
+    SetWindowPos(h, NULL, bounds->left, bounds->top, bounds->right - bounds->left,
+                 bounds->bottom - bounds->top, SWP_NOZORDER | SWP_NOACTIVATE);
+    layout();
+    if (g_src) {
+      canReturn = 0;
+      if (!g_edit) render_view(0);
+      place.y = MulDiv(place.y, g_dpi, oldDpi);
+      restore_place(place);
+    }
+    InvalidateRect(h, NULL, FALSE);
+    return 0;
+  }
   case WM_ENTERSIZEMOVE: g_inSizeMove = 1; return 0;
   case WM_EXITSIZEMOVE: g_inSizeMove = 0; maybe_rerender(); return 0;
   case WM_GETMINMAXINFO: {
@@ -3505,10 +3859,17 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   }
   case WM_ERASEBKGND: return 1;
   case WM_PAINT: paint_bar(h); return 0;
-  case WM_DRAWITEM:
-    if (((const DRAWITEMSTRUCT *)lp)->CtlID >= ID_F_BOLD) draw_tool((const DRAWITEMSTRUCT *)lp);
-    else draw_button((const DRAWITEMSTRUCT *)lp);
+  case UPDATE_STATUS: update_status(); return 0;
+  case WM_DRAWITEM: {
+    DRAWITEMSTRUCT *d = (DRAWITEMSTRUCT *)lp;
+    if (d->hwndItem != g_status) break;
+    int saved = SaveDC(d->hDC);
+    RECT r = d->rcItem;
+    fill_color(d->hDC, &r, colors.bar);
+    draw_status_text(d->hDC, r, (LPCWSTR)d->itemData);
+    RestoreDC(d->hDC, saved);
     return TRUE;
+  }
   case WM_COMMAND:
     if (LOWORD(wp) >= ID_F_BOLD && LOWORD(wp) < ID_F_LAST) {
       if (g_edit) apply_tool(LOWORD(wp));
@@ -3520,15 +3881,33 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case ID_TOGGLE: toggle_mode(); return 0;
     case ID_FIND: cmd_find(); return 0;
     case ID_OPEN: cmd_open(); SetFocus(g_re); return 0;
-    case ID_SAVE: cmd_save(0); SetFocus(g_re); return 0;
+    case ID_SAVE: cmd_save(); SetFocus(g_re); return 0;
     case ID_EDIT:
-      if(HIWORD(wp)==EN_CHANGE && g_edit && !g_loading){ canReturn=0; countStale=1; refresh_status(); }
-      if (HIWORD(wp) == EN_CHANGE && g_edit && !g_loading && !g_dirty) { g_dirty = 1; update_title(); }
+      if (HIWORD(wp) == EN_CHANGE && g_edit && !g_loading) {
+        canReturn = 0;
+        countStale = 1;
+        refresh_status();
+        if (!g_dirty) { g_dirty = 1; update_title(); }
+      }
       return 0;
     }
     break;
   case WM_NOTIFY: {
     const NMHDR *nh = (const NMHDR *)lp;
+    if (nh->hwndFrom == g_mainBar || nh->hwndFrom == g_sideBar || nh->hwndFrom == g_formatBar) {
+      if (nh->code == NM_CUSTOMDRAW) return toolbar_draw((NMCUSTOMDRAW *)lp);
+      if (nh->code == TBN_GETINFOTIPW) {
+        NMTBGETINFOTIPW *tip = (NMTBGETINFOTIPW *)lp;
+        lstrcpynW(tip->pszText, command_label(tip->iItem), tip->cchTextMax);
+        return 0;
+      }
+      break;
+    }
+    if (nh->code == NM_CUSTOMDRAW) {
+      DWORD_PTR data;
+      if (GetWindowSubclass(nh->hwndFrom, tooltip_proc, 1, &data))
+        return tooltip_draw((NMTTCUSTOMDRAW *)lp);
+    }
     if (nh->hwndFrom != g_re) break;
     if(nh->code==EN_SELCHANGE) refresh_status();
     if (nh->code == EN_LINK && !g_edit) {
@@ -3548,16 +3927,36 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     break;
   }
-#ifdef MDR_TEST
-  case WM_APP + 1: run_test(); return 0;
-#endif
   case WM_SETFOCUS: SetFocus(g_re); return 0;
+  case WM_THEMECHANGED:
   case WM_SYSCOLORCHANGE: if (g_src) apply_theme(h); break;
-  case WM_SETTINGCHANGE: if (!theme && g_src && dark != is_dark()) apply_theme(h); break;
+  case WM_DWMCOLORIZATIONCOLORCHANGED:
+    if (g_re && !highContrast) refresh_accent(system_accent());
+    break;
+  case WM_SETTINGCHANGE:
+    if (g_re && (wp == SPI_SETMOUSEHOVERTIME || wp == SPI_SETMESSAGEDURATION || !wp)) {
+      HWND bars[] = {g_mainBar, g_sideBar, g_formatBar};
+      for (int i = 0; i < 3; i++)
+        tooltip_delays((HWND)SendMessageW(bars[i], TB_GETTOOLTIPS, 0, 0));
+    }
+    if (g_re && (wp == SPI_SETNONCLIENTMETRICS || wp == SPI_SETICONMETRICS || !wp)) {
+      ui_metrics();
+      layout();
+      RedrawWindow(h, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+    if (g_src && (wp == SPI_SETHIGHCONTRAST || dark != is_dark())) apply_theme(h);
+    else if (g_re && !highContrast) refresh_accent(system_accent());
+    break;
   case WM_CLOSE:
     if (confirm_discard()) { save_position(h); DestroyWindow(h); }
     return 0;
   case WM_DESTROY: PostQuitMessage(0); return 0;
+  case WM_NCDESTROY:
+    replace_font(&g_fUi, NULL);
+    replace_font(&g_fBold, NULL);
+    replace_font(&g_fSmall, NULL);
+    for (int i = 0; i < TF_COUNT; i++) replace_font(&g_tf[i], NULL);
+    break;
   }
   return DefWindowProcW(h, msg, wp, lp);
 }
@@ -3573,37 +3972,24 @@ static HACCEL create_shortcuts(void) {
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show) {
   (void)hp; (void)cmd;
+  load_theme_api();
   set_ui_language(GetUserDefaultUILanguage());
   DWORD cb=sizeof theme;
   if(RegGetValueW(HKEY_CURRENT_USER,placementKey,L"Theme",RRF_RT_REG_DWORD,NULL,&theme,&cb)!=ERROR_SUCCESS || theme>2) theme=0;
   dark=is_dark();
   g_inst = hi;
-  INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_WIN95_CLASSES };
+  INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_WIN95_CLASSES | ICC_LINK_CLASS };
   InitCommonControlsEx(&icc);
   if (!LoadLibraryW(L"Msftedit.dll")) { MessageBoxW(NULL, ui_text(L"Msftedit.dll not found.", L"Не удалось загрузить Msftedit.dll."), APP_NAME, MB_ICONERROR); return 1; }
-  HDC dc = GetDC(NULL);
-  g_dpi = GetDeviceCaps(dc, LOGPIXELSY);
-  ReleaseDC(NULL, dc);
+  g_dpi = GetDpiForSystem();
 
   WNDCLASSEXW wc;
   memset(&wc, 0, sizeof wc);
   wc.cbSize = sizeof wc;
   wc.lpfnWndProc = wnd_proc;
   wc.hInstance = hi;
-  /* Use the local Windows TXT icon, falling back to the system default. */
-  wchar_t lib[MAX_PATH];
-  UINT n=GetSystemDirectoryW(lib,MAX_PATH);
-  if(n && n+16<MAX_PATH){
-    wcscat(lib,L"\\imageres.dll");
-    HMODULE icons=LoadLibraryExW(lib,NULL,LOAD_LIBRARY_AS_DATAFILE);
-    if(icons){
-      HICON large=(HICON)LoadImageW(icons,MAKEINTRESOURCEW(102),IMAGE_ICON,GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON),0);
-      HICON small=(HICON)LoadImageW(icons,MAKEINTRESOURCEW(102),IMAGE_ICON,GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),0);
-      if(large) wc.hIcon=large;
-      if(small) wc.hIconSm=small;
-      FreeLibrary(icons);
-    }
-  }
+  LoadIconMetric(hi, MAKEINTRESOURCEW(IDI_MDREADER), LIM_LARGE, &wc.hIcon);
+  LoadIconMetric(hi, MAKEINTRESOURCEW(IDI_MDREADER), LIM_SMALL, &wc.hIconSm);
   wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
   wc.lpszClassName = L"MDReaderWnd";
   RegisterClassExW(&wc);
@@ -3616,9 +4002,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show) {
   HWND h = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, APP_NAME, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                            CW_USEDEFAULT, CW_USEDEFAULT, ww, wh, NULL, NULL, hi, NULL);
   if (!h) return 1;
-  if(dark){
-    DwmSetWindowAttribute(h,20,&dark,sizeof dark);
-    SetWindowTheme(g_re,L"DarkMode_Explorer",NULL);
+  if(darkControls){
+    DwmSetWindowAttribute(h,20,&darkControls,sizeof darkControls);
+    window_theme(g_re, L"DarkMode_Explorer");
   }
   layout();
 
@@ -3635,18 +4021,35 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show) {
     SetFocus(g_re);
   }
   LocalFree(argv);
-#ifdef MDR_TEST
-  PostMessageW(h, WM_APP + 1, 0, 0);
-#endif
 
   HACCEL ha = create_shortcuts();
   MSG m;
   while (GetMessageW(&m, NULL, 0, 0) > 0) {
     if (findDialog && IsDialogMessageW(findDialog, &m)) continue;
+    if (m.message == WM_KEYDOWN && (m.wParam == VK_F6 ||
+        (m.wParam == VK_TAB && m.hwnd != g_re))) {
+      HWND cycle[] = {g_re, g_mainBar, g_sideBar, g_formatBar};
+      int count = g_edit ? 4 : 3;
+      int step = GetKeyState(VK_SHIFT) < 0 ? count - 1 : 1;
+      for (int i = 0; i < count; i++) {
+        if (cycle[i] != m.hwnd) continue;
+        HWND next = cycle[(i + step) % count];
+        SetFocus(next);
+        if (next != g_re) SendMessageW(next, TB_SETHOTITEM, 0, 0);
+        break;
+      }
+      continue;
+    }
+    if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE && m.hwnd != g_re) {
+      SetFocus(g_re);
+      continue;
+    }
     if (!TranslateAcceleratorW(h, ha, &m)) {
       TranslateMessage(&m);
       DispatchMessageW(&m);
     }
   }
+  DestroyAcceleratorTable(ha);
+  if (ux.module) FreeLibrary(ux.module);
   return (int)m.wParam;
 }

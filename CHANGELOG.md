@@ -1,5 +1,14 @@
 # Changelog
 
+## MD Reader 1.2 (v1.2.0.0)
+
+- MD Reader now has its own `.md` icon, with a separate 16×16 design for small views. The app leaves Windows file icons unchanged.
+- **Ctrl+V** pastes plain text in the editor. Fonts, sizes and colors from the clipboard are discarded. Markdown characters stay intact.
+- The toolbars and status bar use native Windows controls and system fonts. Press **F6** or **Shift+F6** to move between the document and the toolbars.
+- Buttons have a neutral hover highlight. Links follow the Windows accent color, adjusted for contrast. Dark mode has a fallback palette when Windows visual styles are unavailable.
+- Improved layout on narrow windows and when moving between displays with different scaling. Fixed the blank strip below the toolbar when scrolling after a resize.
+- The **About** dialog shows the app icon and version in a standard light Windows dialog, even when the editor uses the dark theme.
+
 ## MD Reader 1.1 (v1.1.0.0)
 
 - Switching between preview and editing keeps your place in the document, including the caret and selected text. The button now says **Edit** in preview and **View** in the editor.

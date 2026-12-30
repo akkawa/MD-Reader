@@ -1,13 +1,22 @@
-# MD Reader — Блокнот для Markdown
+<img src="docs/icon.png" width="128" alt="Логотип MD Reader">
 
-Лёгкая программа для чтения и редактирования Markdown в Windows. При переключении между просмотром и исходным текстом сохраняются выделение и положение курсора.
+# MD Reader
 
-[![MD Reader 1.1](https://img.shields.io/badge/release-1.1-2563eb)](https://github.com/akkawa/MD-Reader/releases/tag/v1.1.0.0)
-![Windows x64](https://img.shields.io/badge/Windows-x64-475569)
-[![ZIP 77 KiB](https://img.shields.io/badge/ZIP-77_KiB-475569)](https://github.com/akkawa/MD-Reader/releases/download/v1.1.0.0/MDReader-1.1-win-x64.zip)
+**Блокнот для Markdown**
+
+Читайте и редактируйте Markdown в Windows. При переключении между просмотром и исходным текстом сохраняются выделение и положение курсора.
+
+Минималистичный интерфейс: только основные функции и ничего лишнего.
+
+[![MD Reader 1.2](https://img.shields.io/badge/release-1.2-057093)](https://github.com/akkawa/MD-Reader/releases/tag/v1.2.0.0)
+![Windows x64](https://img.shields.io/badge/Windows-x64-0078D4)
+![Язык программирования: C](https://img.shields.io/badge/language-C-475569?logo=c&logoColor=white)
+![Интерфейс: Win32 + RichEdit](https://img.shields.io/badge/UI-Win32_%2B_RichEdit-057093)
+![Без установки: один EXE-файл](https://img.shields.io/badge/portable-single_EXE-475569)
+[![ZIP 118 КиБ](https://img.shields.io/badge/ZIP-118_KiB-237D51)](https://github.com/akkawa/MD-Reader/releases/download/v1.2.0.0/MDReader-1.2-win-x64.zip)
 [![MIT](https://img.shields.io/badge/license-MIT-475569)](LICENSE)
 
-**[Скачать для Windows x64](https://github.com/akkawa/MD-Reader/releases/download/v1.1.0.0/MDReader-1.1-win-x64.zip)** · [Что нового](CHANGELOG-ru.md) · [English](README.md)
+**[Скачать для Windows x64](https://github.com/akkawa/MD-Reader/releases/download/v1.2.0.0/MDReader-1.2-win-x64.zip)** · [Что нового](CHANGELOG-ru.md) · [English](README.md)
 
 ## От чтения к правке
 
@@ -54,7 +63,9 @@
 | --- | --- |
 | Ctrl+O | Открыть файл |
 | Ctrl+S | Сохранить изменения |
+| Ctrl+V | Вставить текст без форматирования в редакторе |
 | Ctrl+F | Найти текст |
+| F6 / Shift+F6 | Переключить фокус между документом и панелями инструментов |
 | Enter | Перейти к следующему совпадению в окне поиска |
 | Esc | Закрыть окно поиска |
 | Ctrl+колесо мыши | Изменить масштаб |

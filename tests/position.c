@@ -36,13 +36,48 @@ static LONG find_text(const wchar_t *text) {
   return cp;
 }
 
+static void check_command(HWND bar, int id, const wchar_t *expected) {
+  wchar_t label[128] = {0};
+  TBBUTTONINFOW info = { .cbSize = sizeof info, .dwMask = TBIF_TEXT,
+                         .pszText = label, .cchText = ARRAYSIZE(label) };
+  check("command found", 1, SendMessageW(bar, TB_GETBUTTONINFOW, id, (LPARAM)&info) >= 0, 0);
+  check("localized command", 0, wcscmp(label, expected), 0);
+}
+
+static void check_tooltips(void) {
+  UINT hover = 400, seconds = 5;
+  SystemParametersInfoW(SPI_GETMOUSEHOVERTIME, 0, &hover, 0);
+  SystemParametersInfoW(SPI_GETMESSAGEDURATION, 0, &seconds, 0);
+  HWND bars[] = {g_mainBar, g_sideBar, g_formatBar};
+  for (int i = 0; i < 3; i++) {
+    HWND tip = (HWND)SendMessageW(bars[i], TB_GETTOOLTIPS, 0, 0);
+    DWORD_PTR data;
+    check("native tooltip", 1, tip && GetWindowSubclass(tip, tooltip_proc, 1, &data), 0);
+    check("initial hover", min(2ULL*hover, 32767), SendMessageW(tip, TTM_GETDELAYTIME, TTDT_INITIAL, 0), 0);
+    check("adjacent hover", min(hover, 32767), SendMessageW(tip, TTM_GETDELAYTIME, TTDT_RESHOW, 0), 0);
+    check("tooltip duration", min(1000ULL*seconds, 32767), SendMessageW(tip, TTM_GETDELAYTIME, TTDT_AUTOPOP, 0), 0);
+  }
+}
+
+static RECT command_rect(HWND bar, int id) {
+  RECT r = {0};
+  check("command rect", 1, !!SendMessageW(bar, TB_GETRECT, id, (LPARAM)&r), 0);
+  return r;
+}
+
+static void click_command(HWND bar, int id) {
+  RECT r = command_rect(bar, id);
+  LPARAM pt = MAKELPARAM((r.left + r.right)/2, (r.top + r.bottom)/2);
+  SendMessageW(bar, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+  SendMessageW(bar, WM_LBUTTONUP, 0, pt);
+}
+
 static void switch_mode(void) {
-  wchar_t label[16] = {0};
-  GetWindowTextW(g_btnToggle, label, 16);
   const wchar_t *action = ui_ru ? (g_edit ? L"Просмотр" : L"Редактировать") : (g_edit ? L"View" : L"Edit");
-  check("button action", 0, wcscmp(label, action), 0);
-  SetFocus(g_btnToggle);
-  SendMessageW(g_btnToggle, BM_CLICK, 0, 0);
+  check_command(g_mainBar, ID_TOGGLE, action);
+  int before = g_edit;
+  click_command(g_mainBar, ID_TOGGLE);
+  check("toolbar switched mode", !before, g_edit, 0);
   UpdateWindow(g_re);
 }
 
@@ -50,6 +85,13 @@ static int screen_y(LONG cp) {
   POINT pt = {0, char_y(cp)};
   MapWindowPoints(g_re, g_wnd, &pt, 1);
   return pt.y;
+}
+
+static void check_text_top(void) {
+  RECT text = {0};
+  SendMessageW(g_re, EM_GETRECT, 0, (LPARAM)&text);
+  MapWindowPoints(g_re, g_wnd, (POINT *)&text, 2);
+  check("text reaches toolbar", barHeight + (g_edit ? formatHeight : 0), text.top, 0);
 }
 
 static void exercise(int count, int line) {
@@ -86,8 +128,9 @@ static void exercise(int count, int line) {
   SendMessageW(g_re, EM_SCROLLCARET, 0, 0);
   POINT scroll = {0, char_y(cp) - 240};
   SendMessageW(g_re, EM_SETSCROLLPOS, 0, (LPARAM)&scroll);
+  check_text_top();
   int y = screen_y(cp);
-  check("scrolled to target", S(BAR_H) + 240, y, 20);
+  check("scrolled to target", barHeight + 240, y, 20);
   for (int i = 0; i < 5; i++) {
     switch_mode();
     check("scroll without clicking", y, screen_y(src), 60);
@@ -128,6 +171,22 @@ static void exercise(int count, int line) {
   check("scroll from editor", y, screen_y(find_text(word) + 3), 65);
   switch_mode();
   check("return to editor", y, screen_y(src), 3);
+}
+
+/* Exercise RichEdit's EN_LINK path without opening an external application. */
+static void anchor_test(void) {
+  free(g_src);
+  g_src = _wcsdup(L"[Jump](#target)\n\n## Target\n\nText");
+  g_dirty = 0;
+  render_view(0);
+  LONG link = find_text(L"Jump"), target = find_text(L"Target");
+  POINTL pt = {0};
+  SendMessageW(g_re, EM_POSFROMCHAR, (WPARAM)&pt, link + 1);
+  LPARAM xy = MAKELPARAM(pt.x + 1, pt.y + S(6));
+  SendMessageW(g_re, WM_MOUSEMOVE, 0, xy);
+  SendMessageW(g_re, WM_LBUTTONDOWN, MK_LBUTTON, xy);
+  SendMessageW(g_re, WM_LBUTTONUP, 0, xy);
+  check("internal link jumps to heading", target, reading_place().sel.cpMin, 0);
 }
 
 static void search_test(void) {
@@ -197,14 +256,162 @@ static void check_about_layout(void) {
   RECT window, save, themeRect, about;
   GetWindowRect(g_wnd, &window);
   SetWindowPos(g_wnd, NULL, 0, 0, S(600), S(420), SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
-  GetWindowRect(g_btnSave, &save);
-  GetWindowRect(themeBtn, &themeRect);
-  GetWindowRect(aboutBtn, &about);
-  check("About visible", 1, !!IsWindowVisible(aboutBtn), 0);
+  save = command_rect(g_mainBar, ID_SAVE);
+  themeRect = command_rect(g_sideBar, ID_THEME);
+  about = command_rect(g_sideBar, ID_ABOUT);
+  MapWindowPoints(g_mainBar, g_wnd, (POINT *)&save, 2);
+  MapWindowPoints(g_sideBar, g_wnd, (POINT *)&themeRect, 2);
+  MapWindowPoints(g_sideBar, g_wnd, (POINT *)&about, 2);
+  check("About visible", 1, !!IsWindowVisible(g_sideBar), 0);
   check("About at minimum width", 1, save.right <= themeRect.left && themeRect.right <= about.left, 0);
-  check("About is icon-sized", S(BTN_H), about.right - about.left, 0);
+  check("About is icon-sized", buttonHeight, about.right - about.left, 0);
   SetWindowPos(g_wnd, NULL, 0, 0, window.right - window.left, window.bottom - window.top,
                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+}
+
+/* Send the real window procedure a sequence of monitor transitions. This
+   checks our own layout without changing the user's display settings. */
+static void dpi_layout_test(void) {
+  RECT original;
+  GetWindowRect(g_wnd, &original);
+  int initial = g_dpi;
+  int dpis[] = {96, 120, 144, 168, 192, 240, 288, 96, initial};
+  check("per-monitor v2", 1, !!AreDpiAwarenessContextsEqual(
+          GetWindowDpiAwarenessContext(g_wnd), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2), 0);
+  free(g_src);
+  g_src = _wcsdup(L"An **example** paragraph.");
+  render_view(0);
+  for (int edit = 0; edit < 2; edit++) {
+    LONG cp = find_text(L"example");
+    SendMessageW(g_re, EM_SETSEL, cp, cp + 7);
+    if (edit) {
+      SendMessageW(g_re, EM_REPLACESEL, TRUE, (LPARAM)L"updated");
+      SendMessageW(g_re, EM_SETSEL, cp, cp + 7);
+    }
+    for (int i = 0; i < (int)ARRAYSIZE(dpis); i++) {
+      int dpi = dpis[i];
+      RECT bounds = original;
+      bounds.right = bounds.left + MulDiv(600, dpi, 96);
+      bounds.bottom = bounds.top + MulDiv(420, dpi, 96);
+      SendMessageW(g_wnd, WM_DPICHANGED, MAKELONG(dpi, dpi), (LPARAM)&bounds);
+      check("DPI", dpi, g_dpi, 0);
+      check_text_top();
+      RECT work = {-1920, -100, 0, 980};
+      POINT pt = tooltip_origin((POINT){-960, 400}, work, S(100), S(31));
+      check("tip centered", -960, pt.x + S(100)/2, 0);
+      check("tip above pointer", 400-S(20), pt.y + S(31), 0);
+      pt = tooltip_origin((POINT){-1919, -99}, work, S(100), S(31));
+      check("tip near left edge", work.left, pt.x, 0);
+      check("tip below pointer at top", -99+S(20), pt.y, 0);
+      pt = tooltip_origin((POINT){-1, 979}, work, S(100), S(31));
+      check("tip near right edge", work.right, pt.x + S(100), 0);
+      NONCLIENTMETRICSW metrics = { .cbSize = sizeof metrics };
+      LOGFONTW lf = {0};
+      check("read system fonts", 1, !!SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS,
+            sizeof metrics, &metrics, 0, dpi), 0);
+      GetObjectW(g_fUi, sizeof lf, &lf);
+      check("system UI font size", metrics.lfMessageFont.lfHeight, lf.lfHeight, 0);
+      GetObjectW(g_fSmall, sizeof lf, &lf);
+      check("status font size", metrics.lfStatusFont.lfHeight, lf.lfHeight, 0);
+      ReadingPlace p = reading_place();
+      check("DPI selection start", cp, p.sel.cpMin, 0);
+      check("DPI selection end", cp + 7, p.sel.cpMax, 0);
+      check("DPI dirty state", edit, g_dirty, 0);
+      check("formatting row", edit, !!IsWindowVisible(g_formatBar), 0);
+      RECT left, right;
+      GetWindowRect(g_mainBar, &left);
+      GetWindowRect(g_sideBar, &right);
+      check("no command overlap", 1, left.right <= right.left, 0);
+      check("status parts", 4, (int)SendMessageW(g_status, SB_GETPARTS, 0, 0), 0);
+      update_status();
+      check("status encoding", 0, wcscmp(statusText[3], L"UTF-8"), 0);
+      if (edit) {
+        RECT client;
+        GetClientRect(g_formatBar, &client);
+        int last = 0;
+        for (int k = 0; k < NTOOLS; k++) {
+          RECT r = command_rect(g_formatBar, TOOLS[k].id);
+          check("format tool inside bar", 1, r.left >= last && r.right <= client.right &&
+                r.top >= 0 && r.bottom <= client.bottom && r.bottom - r.top >= S(24) &&
+                r.right - r.left >= S(29), 0);
+          POINT center = {(r.left + r.right)/2, (r.top + r.bottom)/2};
+          int hit = (int)SendMessageW(g_formatBar, TB_HITTEST, 0, (LPARAM)&center);
+          check("format tool hit test", k + TOOLS[k].group, hit, 0);
+          last = r.right;
+        }
+      }
+    }
+    if (edit) {
+      check("DPI preserves undo", 1, !!SendMessageW(g_re, EM_CANUNDO, 0, 0), 0);
+      check("DPI preserves edit", cp, find_text(L"updated"), 0);
+      SetWindowTextW(g_re, L"**mark**");
+      SendMessageW(g_re, EM_SETSEL, 0, -1);
+      click_command(g_formatBar, ID_F_CLEAR);
+      check_label(g_re, L"mark");
+      click_command(g_formatBar, ID_F_CODEBLOCK);
+      check("code fence", 0, find_text(L"\x60\x60\x60"), 0);
+    }
+    switch_mode();
+  }
+  g_dirty = 0;
+  SetWindowPos(g_wnd, NULL, 0, 0, original.right - original.left, original.bottom - original.top,
+               SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+}
+
+/* Supply colors locally; never write the user's personalization settings. */
+static void accent_test(void) {
+  const COLORREF red = RGB(209,52,56), blue = RGB(0,120,212);
+  COLORREF samples[] = {red, blue, RGB(255,255,0), RGB(255,255,255), RGB(0,0,0)};
+  free(g_src);
+  g_src = _wcsdup(L"Text [example](https://example.org)");
+  for (int mode = 0; mode < 2; mode++) {
+    dark = mode;
+    set_palette(red, FALSE);
+    COLORREF page = colors.page, bar = colors.bar;
+    COLORREF hover = colors.hover, pressed = colors.pressed;
+    if (mode && bar == RGB(25,25,25) && colors.label == RGB(255,255,255))
+      check("Explorer dark hover", RGB(39,39,39), hover, 0);
+    for (int i = 0; i < (int)ARRAYSIZE(samples); i++) {
+      set_palette(samples[i], FALSE);
+      double link = luminance(colors.rtf[1]) + 0.05;
+      double header = luminance(colors.rtf[6]) + 0.05;
+      check("link contrast", 1, mode ? link/header >= 4.5 : header/link >= 4.5, 0);
+      check("neutral bar", bar, colors.bar, 0);
+      check("accent-independent hover", hover, colors.hover, 0);
+      check("accent-independent press", pressed, colors.pressed, 0);
+      check("neutral document", page, colors.page, 0);
+      check("distinct press", 1, colors.hover != colors.pressed && colors.hover != bar, 0);
+    }
+    set_palette(red, TRUE);
+    refresh_accent(blue);
+    check("high contrast link", GetSysColor(COLOR_HOTLIGHT), colors.rtf[1], 0);
+    check("high contrast hover", colors.bar, colors.hover, 0);
+  }
+  set_palette(red, FALSE);
+  render_view(0);
+  SendMessageW(g_re, EM_SETSEL, 0, 4);
+  refresh_accent(blue);
+  check("blue link", 1, GetBValue(colors.rtf[1]) > GetRValue(colors.rtf[1]), 0);
+  check("preview selection after accent", 4, reading_place().sel.cpMax, 0);
+  check("preview link intact", 1, find_text(L"example") > 0, 0);
+  switch_mode();
+  SendMessageW(g_re, EM_SETSEL, 0, 4);
+  SendMessageW(g_re, EM_REPLACESEL, TRUE, (LPARAM)L"Test");
+  refresh_accent(red);
+  check("accent during edit", red, colors.accent, 0);
+  check("accent keeps dirty flag", 1, g_dirty, 0);
+  check("accent keeps edit caret", 4, reading_place().sel.cpMin, 0);
+  check("accent keeps undo", 1, !!SendMessageW(g_re, EM_UNDO, 0, 0), 0);
+  check("undo restores text", 0, find_text(L"Text"), 0);
+  SendMessageW(g_wnd, WM_DWMCOLORIZATIONCOLORCHANGED, 0, 0);
+  check("DWM refresh", system_accent(), colors.accent, 0);
+  refresh_accent(red);
+  SendMessageW(g_wnd, WM_SETTINGCHANGE, 0, (LPARAM)L"ImmersiveColorSet");
+  check("settings refresh", system_accent(), colors.accent, 0);
+  switch_mode();
+  g_dirty = 0;
+  theme = 0;
+  apply_theme(g_wnd);
 }
 
 /* Exercise the actual theme handler without writing the user's preferences. */
@@ -217,7 +424,21 @@ static void theme_test(void) {
     for (DWORD mode = 1; mode <= 2; mode++) {
       theme = mode;
       apply_theme(g_wnd);
+      check_tooltips();
       check("theme mode", mode == 2, dark, 0);
+      if (darkControls) {
+        check("command bar below page brightness", 1,
+              GetGValue(colors.bar) <= GetGValue(colors.page), 0);
+        check("hover distinct from normal", 1, colors.hover != colors.bar, 0);
+        if (!ux.module) {
+          check("fallback toolbar", blend(GetSysColor(COLOR_WINDOWTEXT), RGB(56,56,56), 45), colors.bar, 0);
+          check("fallback document", RGB(33,33,33), colors.page, 0);
+          check("fallback label", RGB(255,255,255), colors.label, 0);
+          check("fallback text", colors.label, colors.ink, 0);
+          check("fallback hover", blend(colors.bar, colors.label, 6), colors.hover, 0);
+          check("fallback pressed", blend(colors.bar, colors.label, 10), colors.pressed, 0);
+        }
+      }
       check("palette contrast", 1, colors.page != colors.ink, 0);
       check("preview and editor text color", colors.ink, colors.rtf[0], 0);
       ReadingPlace p = reading_place();
@@ -233,6 +454,8 @@ static void theme_test(void) {
 }
 
 int main(int argc, char **argv) {
+  /* Pass "no-ux" after the language to exercise startup without visual styles. */
+  if (argc < 3 || strcmp(argv[2], "no-ux")) load_theme_api();
   set_ui_language(MAKELANGID(LANG_FRENCH, SUBLANG_DEFAULT));
   check("English fallback", 0, ui_ru, 0);
   LANGID lang = GetUserDefaultUILanguage();
@@ -240,15 +463,21 @@ int main(int argc, char **argv) {
   set_ui_language(lang);
   check("display language", PRIMARYLANGID(lang) == LANG_RUSSIAN, ui_ru, 0);
   init_test();
-  check_label(g_btnOpen, ui_ru ? L"Открыть" : L"Open");
-  check_label(g_btnSave, ui_ru ? L"Сохранить" : L"Save");
-  check_label(themeBtn, ui_ru ? L"Тема" : L"Theme");
-  check_label(aboutBtn, ui_ru ? L"О программе MD Reader" : L"About MD Reader");
+  check_tooltips();
+  SendMessageW((HWND)SendMessageW(g_mainBar, TB_GETTOOLTIPS, 0, 0), TTM_SETDELAYTIME, TTDT_INITIAL, 42);
+  SendMessageW(g_wnd, WM_SETTINGCHANGE, SPI_SETMOUSEHOVERTIME, 0);
+  check_tooltips();
+  check_command(g_mainBar, ID_OPEN, ui_ru ? L"Открыть" : L"Open");
+  check_command(g_mainBar, ID_SAVE, ui_ru ? L"Сохранить" : L"Save");
+  check_command(g_sideBar, ID_THEME, ui_ru ? L"Тема" : L"Theme");
+  check_command(g_sideBar, ID_ABOUT, ui_ru ? L"О программе MD Reader" : L"About MD Reader");
   check_about_layout();
-  check_label(g_tools[0], ui_ru ? L"Полужирный" : L"Bold");
+  check_command(g_formatBar, ID_F_BOLD, ui_ru ? L"Полужирный" : L"Bold");
   update_title();
   check_label(g_wnd, ui_ru ? L"Без имени — MD Reader" : L"Untitled — MD Reader");
   theme_test();
+  accent_test();
+  dpi_layout_test();
   exercise(50, 34);
   exercise(1000, 880);
   free(g_src);
@@ -258,12 +487,22 @@ int main(int argc, char **argv) {
   check("new empty document", 0, reading_place().sel.cpMin, 0);
   fmt_link();
   check("localized placeholder", ui_ru ? 5 : 4, reading_place().sel.cpMax - reading_place().sel.cpMin, 0);
+  SetWindowTextW(g_re, L"First\rSecond");
+  int length;
+  wchar_t *format = re_text(&length), *source = editor_text();
+  check("formatting keeps RichEdit offsets", 12, length, 0);
+  check("formatting uses CR", 0, wcscmp(format, L"First\rSecond"), 0);
+  check("source uses LF", 0, wcscmp(source, L"First\nSecond"), 0);
+  free(format);
+  free(source);
   SetWindowTextW(g_re, L"");
   switch_mode();
   check("empty preview", 0, reading_place().sel.cpMin, 0);
   check("empty search", 0, find_next(L"word", FR_DOWN), 0);
+  anchor_test();
   search_test();
   DestroyWindow(g_wnd); /* bypass WM_CLOSE: never save test window placement */
+  if (ux.module) FreeLibrary(ux.module);
   printf("UI %04x, localization / theme / position / search failures: %d\n", lang, failures);
   return failures != 0;
 }
