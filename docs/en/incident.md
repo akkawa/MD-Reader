@@ -2,7 +2,7 @@
 
 At 5:59 PM on Friday, **the intern** disabled the tests.
 
-> “All green now.” — Last message before the weekend.
+> “All green. I’m out. Have a good weekend, everyone!”
 
 ### Investigation checklist
 
@@ -14,15 +14,15 @@ At 5:59 PM on Friday, **the intern** disabled the tests.
 
 | Time | Who | Message |
 | --- | --- | --- |
-| 09:41 | Me | Which asshole disabled the tests? |
-| 09:42 | Me | *Message deleted* |
-| 09:43 | Me | You didn't screenshot that, did you? |
-| 09:43 | Intern | It's already in the README. |
+| 9:41 AM | Me | Which asshole disabled the tests on Friday? |
+| 9:42 AM | Me | *Message deleted* |
+| 9:43 AM | Me | You didn’t screenshot that, did you? |
+| 9:43 AM | Intern | What do you think you’re looking at? |
 
 Seen by **38 of 38**.
 
 ### Action items
 
-- [ ] Turn the tests back on
+- [ ] Re-enable the tests
 - [ ] Apologize to the intern
-- [ ] Run `git blame` before opening my mouth
+- [ ] Run `git blame` before opening my mouth next time
