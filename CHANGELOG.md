@@ -1,5 +1,14 @@
 # Changelog
 
+## MD Reader 1.3 (v1.3.0.0)
+
+- **Back** and **Forward** return you to your reading position after you follow a link to another section or Markdown file. Use the toolbar arrows, **Alt+←** and **Alt+→**, or the side buttons on your mouse.
+- Right-click in preview to **Copy** or **Select All**. The editor also offers **Undo**, **Cut**, **Paste** and **Delete**.
+- Formatting buttons now sit next to **Save**. Switching to the editor no longer adds a second toolbar row. The buttons show their effects, including bold, italic and strikethrough.
+- The highlighter now uses black text on bright yellow in both themes. In high contrast mode, it uses Windows system colors.
+- Local images now respect the `width` and `height` attributes of `<img>`. Set just one dimension to keep the original proportions.
+- Fixed images disappearing when resizing or maximizing the window. Your reading position and selection stay intact.
+
 ## MD Reader 1.2 (v1.2.0.0)
 
 - MD Reader now has its own `.md` icon, with a separate 16×16 design for small views. The app leaves Windows file icons unchanged.

@@ -1,5 +1,6 @@
 /* Standalone Win32 regression test. Build as a console program instead of
-   src/main.c with the same resources and libraries (omit -mwindows and -municode). */
+   src/main.c with the same resources and libraries (omit -mwindows and -municode).
+   Run from the repository root so the image tests can load docs/social-preview.png. */
 #include "../src/main.c"
 
 static int failures;
@@ -91,7 +92,7 @@ static void check_text_top(void) {
   RECT text = {0};
   SendMessageW(g_re, EM_GETRECT, 0, (LPARAM)&text);
   MapWindowPoints(g_re, g_wnd, (POINT *)&text, 2);
-  check("text reaches toolbar", barHeight + (g_edit ? formatHeight : 0), text.top, 0);
+  check("text reaches toolbar", barHeight, text.top, 0);
 }
 
 static void exercise(int count, int line) {
@@ -173,6 +174,20 @@ static void exercise(int count, int line) {
   check("return to editor", y, screen_y(src), 3);
 }
 
+static void click_link(LONG link) {
+  POINTL pt = {0};
+  SendMessageW(g_re, EM_POSFROMCHAR, (WPARAM)&pt, link + 1);
+  LPARAM xy = MAKELPARAM(pt.x + 1, pt.y + S(6));
+  SendMessageW(g_re, WM_MOUSEMOVE, 0, xy);
+  SendMessageW(g_re, WM_LBUTTONDOWN, MK_LBUTTON, xy);
+  SendMessageW(g_re, WM_LBUTTONUP, 0, xy);
+}
+
+static void check_nav(int back, int forward) {
+  check("Back enabled", back, !!SendMessageW(g_mainBar, TB_ISBUTTONENABLED, ID_BACK, 0), 0);
+  check("Forward enabled", forward, !!SendMessageW(g_mainBar, TB_ISBUTTONENABLED, ID_FORWARD, 0), 0);
+}
+
 /* Exercise RichEdit's EN_LINK path without opening an external application. */
 static void anchor_test(void) {
   free(g_src);
@@ -180,13 +195,62 @@ static void anchor_test(void) {
   g_dirty = 0;
   render_view(0);
   LONG link = find_text(L"Jump"), target = find_text(L"Target");
-  POINTL pt = {0};
-  SendMessageW(g_re, EM_POSFROMCHAR, (WPARAM)&pt, link + 1);
-  LPARAM xy = MAKELPARAM(pt.x + 1, pt.y + S(6));
-  SendMessageW(g_re, WM_MOUSEMOVE, 0, xy);
-  SendMessageW(g_re, WM_LBUTTONDOWN, MK_LBUTTON, xy);
-  SendMessageW(g_re, WM_LBUTTONUP, 0, xy);
+  click_link(link);
   check("internal link jumps to heading", target, reading_place().sel.cpMin, 0);
+  check_nav(1, 0);
+  click_command(g_mainBar, ID_BACK);
+  check_nav(0, 1);
+  click_command(g_mainBar, ID_FORWARD);
+  check("Forward to heading", target, reading_place().sel.cpMin, 0);
+}
+
+static void navigation_test(void) {
+  check_command(g_mainBar, ID_BACK, ui_ru ? L"Назад" : L"Back");
+  check_command(g_mainBar, ID_FORWARD, ui_ru ? L"Вперёд" : L"Forward");
+  if (!load_file(L"example\\example.md")) exit(4);
+  check_nav(0, 0);
+  LONG top = find_text(L"Go to Tables");
+  int y = char_y(top);
+  click_link(top);
+  LONG tables = reading_place().sel.cpMin;
+  check("heading visible", 1, tables > top && char_y(tables) >= 0 && char_y(tables) < S(60), 0);
+  check_nav(1, 0);
+  LONG link = find_text(L"Read Me");
+  POINT scroll = {0};
+  SendMessageW(g_re, EM_GETSCROLLPOS, 0, (LPARAM)&scroll);
+  scroll.y += char_y(link) - S(100);
+  SendMessageW(g_re, EM_SETSCROLLPOS, 0, (LPARAM)&scroll);
+  int linkY = char_y(link);
+  click_link(link);
+  check("relative file opened", 1, ends_with_i(g_path, L"\\readme.md"), 0);
+  check_nav(1, 0);
+  click_command(g_mainBar, ID_BACK);
+  check("Back to file", 1, ends_with_i(g_path, L"\\example.md"), 0);
+  check("Back to clicked link", linkY, char_y(link), 2);
+  check_nav(1, 1);
+  click_command(g_mainBar, ID_BACK);
+  check("Back to contents", y, char_y(top), 2);
+  check_nav(0, 1);
+  click_command(g_mainBar, ID_FORWARD);
+  check("Forward to clicked link", linkY, char_y(link), 2);
+  click_command(g_mainBar, ID_FORWARD);
+  check_nav(1, 0);
+  click_link(find_text(L"Back to the example"));
+  check("file and fragment", find_text(L"Links and images"), reading_place().sel.cpMin, 0);
+  SendMessageW(g_re, WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON1), 0);
+  check_nav(1, 1);
+  check("mouse Back", 1, ends_with_i(g_path, L"\\readme.md"), 0);
+  switch_mode();
+  check_nav(0, 0);
+  switch_mode();
+  check_nav(1, 1);
+  click_command(g_mainBar, ID_BACK);
+  activate_url(L"#nonexistent");
+  check_nav(1, 1);
+  activate_url(L"#footnotes");
+  check_nav(1, 0);
+  check("new branch", 2, navCount, 0);
+  check("navigation is read-only", 0, g_dirty, 0);
 }
 
 static void search_test(void) {
@@ -269,6 +333,26 @@ static void check_about_layout(void) {
                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
 }
 
+static void formatting_test(void) {
+  /* Check the Markdown and tooltip behind each sample in toolbar order. */
+  static const wchar_t *expected[] = {
+    L"# x", L"## x", L"### x", L"**x**", L"*x*",
+    L"[x](https://)", L"`x`", L"```\nx\n```",
+    L"- x", L"1. x", L"- [ ] x", L"> x", L"~~x~~", L"==x==", L"x"
+  };
+  _Static_assert(ARRAYSIZE(expected) == NTOOLS, "Test every formatting button");
+  for (int i = 0; i < NTOOLS; i++) {
+    const Tool *tool = &TOOLS[i];
+    check_command(g_formatBar, tool->id, ui_text(tool->tip, tool->tip_ru));
+    SetWindowTextW(g_re, tool->id == ID_F_CLEAR ? L"**x**" : L"x");
+    SendMessageW(g_re, EM_SETSEL, 0, -1);
+    click_command(g_formatBar, tool->id);
+    wchar_t *text = editor_text();
+    check("formatting sample applies matching Markdown", 0, wcscmp(text, expected[i]), 0);
+    free(text);
+  }
+}
+
 /* Send the real window procedure a sequence of monitor transitions. This
    checks our own layout without changing the user's display settings. */
 static void dpi_layout_test(void) {
@@ -276,6 +360,7 @@ static void dpi_layout_test(void) {
   GetWindowRect(g_wnd, &original);
   int initial = g_dpi;
   int dpis[] = {96, 120, 144, 168, 192, 240, 288, 96, initial};
+  int widths[] = {600, 858, 1040};
   check("per-monitor v2", 1, !!AreDpiAwarenessContextsEqual(
           GetWindowDpiAwarenessContext(g_wnd), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2), 0);
   free(g_src);
@@ -288,10 +373,10 @@ static void dpi_layout_test(void) {
       SendMessageW(g_re, EM_REPLACESEL, TRUE, (LPARAM)L"updated");
       SendMessageW(g_re, EM_SETSEL, cp, cp + 7);
     }
-    for (int i = 0; i < (int)ARRAYSIZE(dpis); i++) {
-      int dpi = dpis[i];
+    for (int i = 0; i < (int)(ARRAYSIZE(dpis) * ARRAYSIZE(widths)); i++) {
+      int dpi = dpis[i / ARRAYSIZE(widths)];
       RECT bounds = original;
-      bounds.right = bounds.left + MulDiv(600, dpi, 96);
+      bounds.right = bounds.left + MulDiv(widths[i % ARRAYSIZE(widths)], dpi, 96);
       bounds.bottom = bounds.top + MulDiv(420, dpi, 96);
       SendMessageW(g_wnd, WM_DPICHANGED, MAKELONG(dpi, dpi), (LPARAM)&bounds);
       check("DPI", dpi, g_dpi, 0);
@@ -317,7 +402,7 @@ static void dpi_layout_test(void) {
       check("DPI selection start", cp, p.sel.cpMin, 0);
       check("DPI selection end", cp + 7, p.sel.cpMax, 0);
       check("DPI dirty state", edit, g_dirty, 0);
-      check("formatting row", edit, !!IsWindowVisible(g_formatBar), 0);
+      check("formatting visible only in edit mode", edit, !!IsWindowVisible(g_formatBar), 0);
       RECT left, right;
       GetWindowRect(g_mainBar, &left);
       GetWindowRect(g_sideBar, &right);
@@ -326,17 +411,35 @@ static void dpi_layout_test(void) {
       update_status();
       check("status encoding", 0, wcscmp(statusText[3], L"UTF-8"), 0);
       if (edit) {
-        RECT client;
+        RECT client, format;
+        GetObjectW(g_fBold, sizeof lf, &lf);
+        check("bold sample", FW_BOLD, lf.lfWeight, 0);
+        check("sample size", metrics.lfMessageFont.lfHeight, lf.lfHeight, 0);
+        GetObjectW(g_fItalic, sizeof lf, &lf);
+        check("italic sample", 1, !!lf.lfItalic, 0);
+        GetObjectW(g_fStrike, sizeof lf, &lf);
+        check("strike sample", 1, !!lf.lfStrikeOut, 0);
+        GetWindowRect(g_formatBar, &format);
+        RECT save = command_rect(g_mainBar, ID_SAVE);
+        MapWindowPoints(g_mainBar, NULL, (POINT *)&save, 2);
+        check("format tools after Save", save.right, format.left, 0);
+        TBBUTTON first = {0};
+        SendMessageW(g_formatBar, TB_GETBUTTON, 0, (LPARAM)&first);
+        check("divider before H1", 1, !!(first.fsStyle & BTNS_SEP), 0);
+        check("format tools before Theme", 1, format.right <= right.left, 0);
+        check("one toolbar row", left.top, format.top, 0);
+        check("matching toolbar height", left.bottom, format.bottom, 0);
+        check("shared system font", 1, (HFONT)SendMessageW(g_formatBar, WM_GETFONT, 0, 0) == g_fUi, 0);
         GetClientRect(g_formatBar, &client);
         int last = 0;
         for (int k = 0; k < NTOOLS; k++) {
           RECT r = command_rect(g_formatBar, TOOLS[k].id);
           check("format tool inside bar", 1, r.left >= last && r.right <= client.right &&
                 r.top >= 0 && r.bottom <= client.bottom && r.bottom - r.top >= S(24) &&
-                r.right - r.left >= S(29), 0);
+                r.right - r.left >= S(24) - 1, 0);
           POINT center = {(r.left + r.right)/2, (r.top + r.bottom)/2};
           int hit = (int)SendMessageW(g_formatBar, TB_HITTEST, 0, (LPARAM)&center);
-          check("format tool hit test", k + TOOLS[k].group, hit, 0);
+          check("format tool hit test", 1 + k + TOOLS[k].group, hit, 0);
           last = r.right;
         }
       }
@@ -344,12 +447,7 @@ static void dpi_layout_test(void) {
     if (edit) {
       check("DPI preserves undo", 1, !!SendMessageW(g_re, EM_CANUNDO, 0, 0), 0);
       check("DPI preserves edit", cp, find_text(L"updated"), 0);
-      SetWindowTextW(g_re, L"**mark**");
-      SendMessageW(g_re, EM_SETSEL, 0, -1);
-      click_command(g_formatBar, ID_F_CLEAR);
-      check_label(g_re, L"mark");
-      click_command(g_formatBar, ID_F_CODEBLOCK);
-      check("code fence", 0, find_text(L"\x60\x60\x60"), 0);
+      formatting_test();
     }
     switch_mode();
   }
@@ -359,6 +457,30 @@ static void dpi_layout_test(void) {
 }
 
 /* Supply colors locally; never write the user's personalization settings. */
+static void marker_test(void) {
+  const wchar_t *words[] = {L"markdown", L"html", L"plain"};
+  free(g_src);
+  g_src = _wcsdup(L"==markdown== <mark>html</mark> plain");
+  for (int mode = 0; mode < 2; mode++) {
+    dark = mode;
+    set_palette(RGB(0,120,212), FALSE);
+    render_view(0);
+    for (int i = 0; i < (int)ARRAYSIZE(words); i++) {
+      LONG cp = find_text(words[i]);
+      SendMessageW(g_re, EM_SETSEL, cp, cp + wcslen(words[i]));
+      CHARFORMAT2W cf = { .cbSize = sizeof cf };
+      SendMessageW(g_re, EM_GETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+      if (i < 2) {
+        check("yellow marker", RGB(255,244,79), cf.crBackColor, 0);
+        check("black marker ink", RGB(0,0,0), cf.crTextColor, 0);
+      } else {
+        check("normal ink after marker", colors.ink, cf.crTextColor, 0);
+        check("marker ends", 1, !!(cf.dwEffects & CFE_AUTOBACKCOLOR), 0);
+      }
+    }
+  }
+}
+
 static void accent_test(void) {
   const COLORREF red = RGB(209,52,56), blue = RGB(0,120,212);
   COLORREF samples[] = {red, blue, RGB(255,255,0), RGB(255,255,255), RGB(0,0,0)};
@@ -385,6 +507,8 @@ static void accent_test(void) {
     set_palette(red, TRUE);
     refresh_accent(blue);
     check("high contrast link", GetSysColor(COLOR_HOTLIGHT), colors.rtf[1], 0);
+    check("high contrast marker", GetSysColor(COLOR_HIGHLIGHT), colors.mark, 0);
+    check("high contrast marker ink", GetSysColor(COLOR_HIGHLIGHTTEXT), colors.markInk, 0);
     check("high contrast hover", colors.bar, colors.hover, 0);
   }
   set_palette(red, FALSE);
@@ -453,6 +577,119 @@ static void theme_test(void) {
   check("system theme", is_dark(), dark, 0);
 }
 
+static void preview_menu_test(void) {
+  for (int state = 0; state < 3; state++) {
+    if (state == 1) {
+      free(g_src);
+      g_src = _wcsdup(L"**Sample** words");
+      render_view(0);
+    }
+    SendMessageW(g_re, EM_SETSEL, 0, state == 2 ? 6 : 0);
+    HMENU menu = document_menu(g_re);
+    check("preview menu size", 2, GetMenuItemCount(menu), 0);
+    check("preview Copy", WM_COPY, GetMenuItemID(menu, 0), 0);
+    check("preview Select all", EM_SETSEL, GetMenuItemID(menu, 1), 0);
+    check("preview Copy enabled", state == 2, !(GetMenuState(menu, 0, MF_BYPOSITION) & MF_GRAYED), 0);
+    check("preview Select all enabled", state != 0, !(GetMenuState(menu, 1, MF_BYPOSITION) & MF_GRAYED), 0);
+    DestroyMenu(menu);
+  }
+}
+
+static void editor_menu_test(void) {
+  static const UINT items[] = {EM_UNDO, 0, WM_CUT, WM_COPY, WM_PASTE, WM_CLEAR, 0, EM_SETSEL};
+  for (int filled = 0; filled <= 1; filled++) {
+    if (filled) {
+      SendMessageW(g_re, EM_REPLACESEL, TRUE, (LPARAM)L"Text");
+      SendMessageW(g_re, EM_SETSEL, 0, 2);
+    }
+    HMENU menu = document_menu(g_re);
+    check("editor menu size", ARRAYSIZE(items), GetMenuItemCount(menu), 0);
+    for (int i = 0; i < (int)ARRAYSIZE(items); i++) {
+      UINT state = GetMenuState(menu, i, MF_BYPOSITION);
+      if (!items[i]) {
+        check("menu separator", 1, !!(state & MF_SEPARATOR), 0);
+        continue;
+      }
+      check("editor menu command", items[i], GetMenuItemID(menu, i), 0);
+      int enabled = items[i] == WM_PASTE ? !!IsClipboardFormatAvailable(CF_UNICODETEXT) : filled;
+      check("editor menu enabled", enabled, !(state & (MF_GRAYED | MF_DISABLED)), 0);
+    }
+    DestroyMenu(menu);
+  }
+  SendMessageW(g_re, EM_UNDO, 0, 0);
+}
+
+static void image_test(void) {
+  static const struct { const wchar_t *tag; int available, width, height; } cases[] = {
+    {L"<img src=\"docs/social-preview.png\" width=\"560\">", 1400, 560, 280},
+    {L"<IMG HEIGHT = '140' src=docs/social-preview.png>", 1400, 280, 140},
+    {L"<img alt='try width=5' width=320 height=200 src='docs/social-preview.png'/>", 1400, 320, 200},
+    {L"<img src='docs/social-preview.png' width='560px' height='invalid'>", 400, 400, 200},
+    {L"<img src='docs/social-preview.png' width='800' height='600'>", 400, 400, 300},
+    {L"<img src='docs/social-preview.png' width='999999999999' height='-1'>", 1400, 1280, 640},
+    {L"![preview](docs/social-preview.png)", 600, 600, 300},
+  };
+  for (int i = 0; i < (int)ARRAYSIZE(cases); i++) {
+    size_t len;
+    char *rtf = md_to_rtf(cases[i].tag, cases[i].available * 15, &len);
+    char goals[96];
+    snprintf(goals, sizeof goals, "\\picw1280\\pich640\\picwgoal%d\\pichgoal%d\n",
+             cases[i].width * 15, cases[i].height * 15);
+    check(goals, 1, strstr(rtf, goals) != NULL, 0);
+    free(rtf);
+  }
+
+  RECT original;
+  GetWindowRect(g_wnd, &original);
+  UINT flags = SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER;
+  SetWindowPos(g_wnd, NULL, 0, 0, S(1000), S(400), flags);
+  free(g_src);
+  g_src = _wcsdup(L"<img src='docs/social-preview.png' width='560'>\n\n"
+                  L"![preview](docs/social-preview.png)\n\nTarget\n\n"
+                  L"![preview](docs/social-preview.png)\n");
+  render_view(0);
+  LONG cp = find_text(L"Target");
+  SendMessageW(g_re, EM_SETSEL, cp, cp + 6);
+  POINT scroll = {0};
+  SendMessageW(g_re, EM_GETSCROLLPOS, 0, (LPARAM)&scroll);
+  scroll.y += char_y(cp) - S(90);
+  SendMessageW(g_re, EM_SETSCROLLPOS, 0, (LPARAM)&scroll);
+  int y = char_y(cp);
+  for (int drag = 0; drag < 2; drag++) {
+    if (drag) SendMessageW(g_wnd, WM_ENTERSIZEMOVE, 0, 0);
+    SetWindowPos(g_wnd, NULL, 0, 0, S(drag ? 1000 : 610), S(400), flags);
+    if (drag) SendMessageW(g_wnd, WM_EXITSIZEMOVE, 0, 0);
+    check("preview width", re_width(), g_renderW, 0);
+    check("preview read-only", 1, !!(GetWindowLongW(g_re, GWL_STYLE) & ES_READONLY), 0);
+    LONG n = 0;
+    wchar_t *text = raw_text(&n);
+    int images = 0;
+    for (LONG i = 0; i < n; i++) images += text[i] == 0xfffc;
+    free(text);
+    check("embedded images after resize", 3, images, 0);
+    check("text after images", cp, find_text(L"Target"), 0);
+    ReadingPlace p = reading_place();
+    check("resize selection start", cp, p.sel.cpMin, 0);
+    check("resize selection end", cp + 6, p.sel.cpMax, 0);
+    check("resize scroll", y, char_y(cp), 2);
+  }
+  scroll.y = S(80);
+  SendMessageW(g_re, EM_SETSCROLLPOS, 0, (LPARAM)&scroll);
+  SetWindowPos(g_wnd, NULL, 0, 0, S(900), S(400), flags);
+  check("scroll inside picture", -S(80), char_y(0), 2);
+  check("offscreen selection", cp, reading_place().sel.cpMin, 0);
+  free(g_src);
+  g_src = _wcsdup(L"![preview](docs/social-preview.png)");
+  render_view(0);
+  scroll.y = S(100);
+  SendMessageW(g_re, EM_SETSCROLLPOS, 0, (LPARAM)&scroll);
+  SetWindowPos(g_wnd, NULL, 0, 0, S(800), S(400), flags);
+  check("single picture stays scrolled", 1, char_y(0) < -S(50), 0);
+  SetWindowPos(g_wnd, NULL, 0, 0, S(900), S(400), flags);
+  check("single picture resize round trip", -S(100), char_y(0), 2);
+  SetWindowPos(g_wnd, NULL, 0, 0, original.right - original.left, original.bottom - original.top, flags);
+}
+
 int main(int argc, char **argv) {
   /* Pass "no-ux" after the language to exercise startup without visual styles. */
   if (argc < 3 || strcmp(argv[2], "no-ux")) load_theme_api();
@@ -476,8 +713,10 @@ int main(int argc, char **argv) {
   update_title();
   check_label(g_wnd, ui_ru ? L"Без имени — MD Reader" : L"Untitled — MD Reader");
   theme_test();
+  marker_test();
   accent_test();
   dpi_layout_test();
+  image_test();
   exercise(50, 34);
   exercise(1000, 880);
   free(g_src);
@@ -485,6 +724,7 @@ int main(int argc, char **argv) {
   render_view(0);
   switch_mode();
   check("new empty document", 0, reading_place().sel.cpMin, 0);
+  editor_menu_test();
   fmt_link();
   check("localized placeholder", ui_ru ? 5 : 4, reading_place().sel.cpMax - reading_place().sel.cpMin, 0);
   SetWindowTextW(g_re, L"First\rSecond");
@@ -499,10 +739,12 @@ int main(int argc, char **argv) {
   switch_mode();
   check("empty preview", 0, reading_place().sel.cpMin, 0);
   check("empty search", 0, find_next(L"word", FR_DOWN), 0);
+  preview_menu_test();
   anchor_test();
   search_test();
+  navigation_test();
   DestroyWindow(g_wnd); /* bypass WM_CLOSE: never save test window placement */
   if (ux.module) FreeLibrary(ux.module);
-  printf("UI %04x, localization / theme / position / search failures: %d\n", lang, failures);
+  printf("UI %04x, localization / theme / position / images / search failures: %d\n", lang, failures);
   return failures != 0;
 }
